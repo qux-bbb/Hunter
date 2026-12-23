@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::model::{Fact, Finding, ScanReport, Severity, StartupEntry};
 
-pub const RULESET_VERSION: &str = "2026.12.3";
+pub const RULESET_VERSION: &str = "2026.12.4";
 pub const RULE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,10 +55,10 @@ pub const RULES: &[RuleInfo] = &[
     },
     RuleInfo {
         id: "HUNTER-DLL-002",
-        title: "同目录发现关注名单 DLL",
+        title: "同目录发现白加黑关注名单 DLL",
         category: "dll_watch",
         default_severity: Severity::Medium,
-        description: "在用户通过 --watch-dll 指定的名单中，对应名称的 DLL 出现在启动程序同目录。",
+        description: "启动目标同目录出现内置银狐/游蛇等公开白加黑报告的 DLL 名称，或 --watch-dll 追加的名称。名称命中即告警，不要求出现在导入表；仅表示候选，不代表 DLL 已加载或恶意。",
     },
     RuleInfo {
         id: "HUNTER-TASK-001",
@@ -197,7 +197,7 @@ fn evaluate_entry(entry: &StartupEntry, facts: &[&Fact], findings: &mut Vec<Find
     let imported: Vec<&Fact> = siblings
         .iter()
         .copied()
-        .filter(|fact| data_bool(fact, "imported"))
+        .filter(|fact| data_bool(fact, "imported") && !data_bool(fact, "builtin_watch"))
         .collect();
     if !imported.is_empty() {
         let exe_signed = facts_of(facts, "pe.signature")
@@ -256,37 +256,75 @@ fn evaluate_entry(entry: &StartupEntry, facts: &[&Fact], findings: &mut Vec<Find
             ],
         });
     }
-    let watched_only: Vec<&Fact> = siblings
+    let watched: Vec<&Fact> = siblings
         .iter()
         .copied()
-        .filter(|fact| data_bool(fact, "watched") && !data_bool(fact, "imported"))
+        .filter(|fact| {
+            data_bool(fact, "watched")
+                && (data_bool(fact, "builtin_watch") || !data_bool(fact, "imported"))
+        })
         .collect();
-    if !watched_only.is_empty() {
-        let names = watched_only
+    if !watched.is_empty() {
+        let names = watched
             .iter()
             .filter_map(|fact| data_str(fact, "name"))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>()
             .join("、");
+        let builtin_count = watched
+            .iter()
+            .filter(|fact| data_bool(fact, "builtin_watch"))
+            .count();
+        let builtin_unsigned_or_invalid = watched.iter().any(|fact| {
+            data_bool(fact, "builtin_watch")
+                && matches!(
+                    data_str(fact, "signature"),
+                    Some("unsigned") | Some("invalid")
+                )
+        });
+        let all_builtin_signed_valid = builtin_count > 0
+            && watched
+                .iter()
+                .filter(|fact| data_bool(fact, "builtin_watch"))
+                .all(|fact| data_str(fact, "signature") == Some("valid"));
+        let exe_signed = facts_of(facts, "pe.signature")
+            .iter()
+            .any(|fact| data_str(fact, "signature") == Some("valid"));
+        let severity = if exe_signed && builtin_unsigned_or_invalid {
+            Severity::High
+        } else if builtin_count == watched.len() && all_builtin_signed_valid {
+            Severity::Low
+        } else {
+            Severity::Medium
+        };
+        let list_label = if builtin_count == watched.len() {
+            "内置银狐/游蛇等白加黑关注名单"
+        } else if builtin_count == 0 {
+            "自定义 --watch-dll 关注名单"
+        } else {
+            "内置与自定义 DLL 关注名单"
+        };
         findings.push(Finding {
             id: String::new(),
             rule_id: "HUNTER-DLL-002".into(),
             rule_version: RULE_VERSION,
-            title: "同目录发现关注名单 DLL".into(),
-            severity: Severity::Medium,
+            title: "同目录发现白加黑关注名单 DLL".into(),
+            severity,
             category: "dll_watch".into(),
             entry_ids: vec![entry.id.clone()],
-            fact_ids: fact_ids(&watched_only),
-            summary: format!("{} 所在目录存在 --watch-dll 指定的文件：{names}。", entry.name),
-            explanation: "该文件命中用户给出的 DLL 名称，但没有出现在此启动 EXE 的静态导入表中。动态加载、插件和延迟绑定都可能使用这种文件，不能仅凭名称判断是否被加载。".into(),
+            fact_ids: fact_ids(&watched),
+            summary: format!("{} 所在目录存在{list_label}中的文件：{names}。", entry.name),
+            explanation: "内置名称来自公开银狐/游蛇等白加黑报告中的同目录侧加载模块或被劫持 DLL，也包含 --watch-dll 追加的名称。规则只确认同目录存在可解析为 PE 的同名文件，不要求它出现在静态导入表中；动态加载、插件和延迟绑定都可能使用这种文件。内置名称命中且签名有效时降为低优先级，非有效签名通常为中，签名启动程序旁出现未签名/无效签名的内置同名 DLL 时为高；自定义关注名仍为中。名称命中只是排查线索，不代表 DLL 已加载或恶意。".into(),
             benign_explanations: vec![
-                "同目录存在合法插件或同名程序组件。".into(),
-                "程序通过 LoadLibrary、配置文件或运行时逻辑动态加载该 DLL。".into(),
+                "合法软件、安装包或开源组件也会随程序附带 version.dll、libcurl.dll、libcef.dll、assimp 等同名 DLL。".into(),
+                "程序可能通过 LoadLibrary、配置文件或运行时逻辑动态加载该 DLL。".into(),
+                "攻击者可以随机化模块名，列表未覆盖的侧载 DLL 仍可能存在；有效签名也不等于文件一定安全。".into(),
             ],
             next_steps: vec![
-                "核对该 DLL 的签名、哈希与软件安装清单。".into(),
-                "需要确认是否加载时，应在隔离环境用受控动态分析，不要直接在主机运行启动项。".into(),
+                "核对同目录 DLL 的签名者、哈希、版本信息、创建时间及它是否属于该软件安装清单。".into(),
+                "重点查看未签名/无效签名、与合法安装器不一致或位于用户可写目录的副本；保留样本与启动配置作为证据。".into(),
+                "需要确认是否实际加载时，应在隔离环境用受控动态分析，不要直接在主机运行启动项。".into(),
             ],
         });
     }

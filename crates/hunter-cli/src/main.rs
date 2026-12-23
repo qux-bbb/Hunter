@@ -29,6 +29,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t = RulesFormat::Text)]
         format: RulesFormat,
     },
+    /// 查看内置白加黑 DLL 关注名单
+    Watchlist {
+        #[arg(long, value_enum, default_value_t = RulesFormat::Text)]
+        format: RulesFormat,
+    },
     /// 让可选 AI 解释已保存的报告（需显式提供端点和模型）
     Ask(AskArgs),
 }
@@ -121,6 +126,10 @@ fn main() -> ExitCode {
         Command::Scan(args) => run_scan(args),
         Command::Rules { format } => {
             print_rules(format);
+            ExitCode::SUCCESS
+        }
+        Command::Watchlist { format } => {
+            print_watchlist(format);
             ExitCode::SUCCESS
         }
         Command::Ask(args) => run_ask(args),
@@ -270,6 +279,34 @@ fn print_rules(format: RulesFormat) {
                     rule.default_severity.label(),
                     rule.category,
                     rule.description
+                );
+            }
+        }
+    }
+}
+
+fn print_watchlist(format: RulesFormat) {
+    match format {
+        RulesFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(hunter_core::watchlist::BUILTIN_WATCH_DLLS)
+                    .unwrap_or_else(|_| "[]".into())
+            );
+        }
+        RulesFormat::Text => {
+            println!(
+                "Hunter 内置 DLL 关注名单（{} 项；规则集 {}）",
+                hunter_core::watchlist::BUILTIN_WATCH_DLLS.len(),
+                rules::RULESET_VERSION
+            );
+            println!(
+                "启动目标同目录出现同名可解析 PE 文件时产生 HUNTER-DLL-002（按签名评为低/中/高优先级）。\n名字命中不等于 DLL 被加载或恶意；合法软件也可能随附同名 DLL。--watch-dll 只追加名称。\n"
+            );
+            for item in hunter_core::watchlist::BUILTIN_WATCH_DLLS {
+                println!(
+                    "{}  [{} · {}]\n  {}\n",
+                    item.name, item.class, item.source, item.usage
                 );
             }
         }

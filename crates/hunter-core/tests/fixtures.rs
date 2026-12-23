@@ -22,6 +22,49 @@ struct FakeProbe {
     pe: HashMap<String, PeObservation>,
 }
 
+struct WatchProbe {
+    candidate: &'static str,
+    imported: bool,
+    must_see_in_watch: &'static str,
+    candidate_signature: SignatureState,
+    exe_signature: SignatureState,
+}
+
+impl Probe for WatchProbe {
+    fn observe_path(&self, path: &Path, _env: &EnvironmentInfo) -> PathObservation {
+        path_observation(&path.to_string_lossy())
+    }
+
+    fn inspect_pe(&self, _path: &Path, watch: &[String]) -> PeInspection {
+        assert!(
+            watch.iter().any(|name| name == self.must_see_in_watch),
+            "expected {} in normalized watch list {watch:?}",
+            self.must_see_in_watch
+        );
+        PeInspection::Parsed(PeObservation {
+            imports: PeImports {
+                imports: if self.imported {
+                    vec![self.candidate.into()]
+                } else {
+                    vec![]
+                },
+                delay_imports: vec![],
+            },
+            candidates: vec![DllCandidate {
+                name: self.candidate.into(),
+                path: format!(r"C:\Apps\{}", self.candidate),
+                signature: self.candidate_signature,
+                imported: self.imported,
+                watched: watch.iter().any(|name| name == self.candidate),
+            }],
+        })
+    }
+
+    fn signature(&self, _path: &Path) -> SignatureState {
+        self.exe_signature
+    }
+}
+
 impl Probe for FakeProbe {
     fn observe_path(&self, path: &Path, _env: &EnvironmentInfo) -> PathObservation {
         self.observations
@@ -251,6 +294,58 @@ fn build_fake_report() -> hunter_core::ScanReport {
     scan_with(collection, &env, &probe, &[], "fixture", 1_700_000_000)
 }
 
+fn scan_watch_probe(
+    candidate: &'static str,
+    imported: bool,
+    must_see_in_watch: &'static str,
+    user_watch: &[String],
+) -> hunter_core::ScanReport {
+    scan_watch_probe_with(
+        candidate,
+        imported,
+        must_see_in_watch,
+        user_watch,
+        SignatureState::Unsigned,
+        SignatureState::Unknown,
+    )
+}
+
+fn scan_watch_probe_with(
+    candidate: &'static str,
+    imported: bool,
+    must_see_in_watch: &'static str,
+    user_watch: &[String],
+    candidate_signature: SignatureState,
+    exe_signature: SignatureState,
+) -> hunter_core::ScanReport {
+    let target_path = r"C:\Apps\Updater.exe";
+    let entry = entry(
+        SourceKind::RegistryRun,
+        "WatchFixture",
+        target_path,
+        vec![target(target_path, TargetRole::Executable)],
+    );
+    let collection = Collection {
+        entries: vec![CollectedEntry::new(entry)],
+        coverage: vec![],
+    };
+    let probe = WatchProbe {
+        candidate,
+        imported,
+        must_see_in_watch,
+        candidate_signature,
+        exe_signature,
+    };
+    scan_with(
+        collection,
+        &EnvironmentInfo::default(),
+        &probe,
+        user_watch,
+        "fixture",
+        1_700_000_000,
+    )
+}
+
 #[test]
 fn six_anomaly_categories_produce_traceable_leads_without_flagging_missing_or_builtin_tasks() {
     let report = build_fake_report();
@@ -307,6 +402,112 @@ fn six_anomaly_categories_produce_traceable_leads_without_flagging_missing_or_bu
             assert!(report.facts.iter().any(|fact| &fact.id == fact_id));
         }
     }
+}
+
+#[test]
+fn builtin_silver_fox_watchlist_alerts_on_same_directory_dll_even_when_not_imported() {
+    for imported in [false, true] {
+        let report = scan_watch_probe("version.dll", imported, "version.dll", &[]);
+        let findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "HUNTER-DLL-002")
+            .collect();
+        assert_eq!(findings.len(), 1, "imported={imported}");
+        assert_eq!(findings[0].severity, Severity::Medium);
+        assert!(findings[0].summary.contains("内置"));
+        assert!(findings[0].summary.contains("version.dll"));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "HUNTER-DLL-001"),
+            "built-in watch hit should replace the generic import-shadow lead"
+        );
+        let sibling = report
+            .facts
+            .iter()
+            .find(|fact| fact.kind == "dll.sibling")
+            .expect("sibling fact");
+        assert_eq!(sibling.data["builtin_watch"], true);
+        assert_eq!(sibling.data["user_watch"], false);
+        assert_eq!(sibling.data["watched"], true);
+    }
+}
+
+#[test]
+fn custom_watch_dlls_remain_supported_alongside_builtin_names() {
+    let report = scan_watch_probe(
+        "custom_watch.dll",
+        false,
+        "custom_watch.dll",
+        &["Custom_Watch.DLL".into()],
+    );
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "HUNTER-DLL-002")
+        .expect("custom watch hit");
+    assert!(finding.summary.contains("自定义"));
+    assert!(finding.summary.contains("custom_watch.dll"));
+    let sibling = report
+        .facts
+        .iter()
+        .find(|fact| fact.kind == "dll.sibling")
+        .expect("sibling fact");
+    assert_eq!(sibling.data["builtin_watch"], false);
+    assert_eq!(sibling.data["user_watch"], true);
+}
+
+#[test]
+fn builtin_watch_severity_uses_dll_and_startup_exe_signatures() {
+    let signed_builtin = scan_watch_probe_with(
+        "libcef.dll",
+        false,
+        "libcef.dll",
+        &[],
+        SignatureState::Valid,
+        SignatureState::Unknown,
+    );
+    let low = signed_builtin
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "HUNTER-DLL-002")
+        .expect("signed builtin DLL still produces a low-priority lead");
+    assert_eq!(low.severity, Severity::Low);
+
+    let unsigned_beside_signed = scan_watch_probe_with(
+        "wjcapture.dll",
+        false,
+        "wjcapture.dll",
+        &[],
+        SignatureState::Unsigned,
+        SignatureState::Valid,
+    );
+    let high = unsigned_beside_signed
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "HUNTER-DLL-002")
+        .expect("unsigned builtin DLL beside a signed EXE");
+    assert_eq!(high.severity, Severity::High);
+
+    let unknown = scan_watch_probe_with(
+        "xpsplog.dll",
+        false,
+        "xpsplog.dll",
+        &[],
+        SignatureState::Unknown,
+        SignatureState::Valid,
+    );
+    assert_eq!(
+        unknown
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "HUNTER-DLL-002")
+            .expect("unknown signature stays a medium lead")
+            .severity,
+        Severity::Medium
+    );
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

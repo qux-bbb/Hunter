@@ -13,6 +13,7 @@ use crate::probe::{
 };
 use crate::rules;
 use crate::util::{expand_percent_env, now_unix};
+use crate::watchlist::{is_builtin_watch, merged_watch_names};
 
 /// Build a report from already collected items. This entry point is public so
 /// fixtures and embedders can exercise the same analysis pipeline without
@@ -25,7 +26,8 @@ pub fn scan_with(
     platform: &str,
     generated_at_unix: u64,
 ) -> ScanReport {
-    let watch = normalize_watch_names(watch_dlls);
+    let user_watch = normalize_watch_names(watch_dlls);
+    let watch = merged_watch_names(&user_watch);
     let mut report = ScanReport::empty(platform, generated_at_unix);
     report.coverage = collection.coverage;
     for (index, mut item) in collection.entries.into_iter().enumerate() {
@@ -40,7 +42,7 @@ pub fn scan_with(
     // pass only assigns IDs and stores observations.
     let entries = report.entries.clone();
     for entry in &entries {
-        analyze_entry(&mut report, entry, env, probe, &watch);
+        analyze_entry(&mut report, entry, env, probe, &watch, &user_watch);
     }
     report.findings = rules::evaluate(&report);
     report.refresh_summary();
@@ -86,6 +88,7 @@ fn analyze_entry(
     env: &EnvironmentInfo,
     probe: &dyn Probe,
     watch: &[String],
+    user_watch: &[String],
 ) {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut targets = entry.launch.targets.clone();
@@ -305,13 +308,19 @@ fn analyze_entry(
                         // Import-name matching there is not a useful lead
                         // unless the user explicitly put the name on the
                         // watch list.
-                        if observation.in_windows_dir && !candidate.watched {
+                        let builtin_watched =
+                            candidate.watched && is_builtin_watch(&candidate.name);
+                        let user_watched = user_watch.iter().any(|name| name == &candidate.name)
+                            || (candidate.watched && !is_builtin_watch(&candidate.name));
+                        if observation.in_windows_dir && !user_watched {
                             continue;
                         }
                         let flags = match (candidate.imported, candidate.watched) {
-                            (true, true) => "导入同名且命中关注名单",
+                            (true, true) if builtin_watched => "导入同名且命中内置关注名单",
+                            (true, true) => "导入同名且命中自定义关注名单",
                             (true, false) => "与导入同名",
-                            (false, true) => "命中关注名单",
+                            (false, true) if builtin_watched => "命中内置关注名单",
+                            (false, true) => "命中自定义关注名单",
                             (false, false) => "同目录候选",
                         };
                         add_fact(
@@ -332,6 +341,8 @@ fn analyze_entry(
                                 "signature": candidate.signature,
                                 "imported": candidate.imported,
                                 "watched": candidate.watched,
+                                "builtin_watch": builtin_watched,
+                                "user_watch": user_watched,
                             }),
                         );
                     }

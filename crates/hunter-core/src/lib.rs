@@ -11,6 +11,7 @@ pub mod pe;
 pub mod probe;
 pub mod rules;
 pub mod util;
+pub mod watchlist;
 
 #[cfg(windows)]
 mod winverify;
