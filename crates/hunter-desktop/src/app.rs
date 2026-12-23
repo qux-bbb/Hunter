@@ -239,7 +239,7 @@ impl HunterApp {
             ai_cancel: Arc::new(AtomicBool::new(false)),
             ai_status: AiStatus::Idle,
             ai_advice: None,
-            message: "尚未扫描。正在准备工作区和读取本机启动配置。".into(),
+            message: "尚未扫描。点击「开始扫描」按需检查本机启动配置；不会自动读取。".into(),
             subscriptions: Vec::new(),
         };
         let inputs = [
@@ -269,8 +269,6 @@ impl HunterApp {
             app.report = Some(report);
             app.scan_state = ScanState::Ready;
             app.message = "已打开本地报告。内容是当时扫描的快照；重新扫描才会读取当前系统。".into();
-        } else {
-            app.request_scan(cx);
         }
         app
     }
@@ -598,6 +596,10 @@ impl HunterApp {
     pub fn report(&self) -> Option<&ScanReport> {
         self.report.as_ref()
     }
+
+    pub fn scan_is_idle(&self) -> bool {
+        matches!(self.scan_state, ScanState::Idle)
+    }
 }
 
 impl Render for HunterApp {
@@ -647,7 +649,8 @@ impl Render for HunterApp {
         }
 
         let list = self.render_list(cx, p, rows);
-        let detail = self.render_detail(detail, p);
+        let has_report = self.report.is_some();
+        let detail = self.render_detail(detail, has_report, p);
         let mut body = div()
             .id("main-body")
             .flex_1()
@@ -713,10 +716,18 @@ impl HunterApp {
         }
         actions = actions
             .child(
-                Button::new("rescan")
-                    .primary()
-                    .label("重新扫描")
-                    .on_click(cx.listener(Self::on_rescan)),
+                Button::new(if self.report.is_some() {
+                    "rescan"
+                } else {
+                    "start-scan"
+                })
+                .primary()
+                .label(if self.report.is_some() {
+                    "重新扫描"
+                } else {
+                    "开始扫描"
+                })
+                .on_click(cx.listener(Self::on_rescan)),
             )
             .child(
                 Button::new("open-report")
@@ -1054,8 +1065,10 @@ impl HunterApp {
                 .p_6()
                 .child(div().text_color(p.muted).child(if self.report.is_some() {
                     "当前筛选条件下没有启动项。"
+                } else if matches!(self.scan_state, ScanState::Scanning) {
+                    "正在扫描本机启动配置…"
                 } else {
-                    "正在等待扫描结果。"
+                    "尚未扫描。点击「开始扫描」按需检查本机自启动项。"
                 }))
         } else {
             div()
@@ -1098,7 +1111,12 @@ impl HunterApp {
             .child(list_area)
     }
 
-    fn render_detail(&self, detail: Option<DetailView>, p: Palette) -> impl IntoElement {
+    fn render_detail(
+        &self,
+        detail: Option<DetailView>,
+        has_report: bool,
+        p: Palette,
+    ) -> impl IntoElement {
         let mut panel = div()
             .id("detail-scroll")
             .flex_1()
@@ -1112,10 +1130,11 @@ impl HunterApp {
             .gap_3();
         let Some(detail) = detail else {
             return panel.child(
-                div()
-                    .mt_8()
-                    .text_color(p.muted)
-                    .child("选择左侧启动项查看原始配置、事实依据和排查建议。"),
+                div().mt_8().text_color(p.muted).child(if has_report {
+                    "选择左侧启动项查看原始配置、事实依据和排查建议。"
+                } else {
+                    "尚未扫描。点击右上角「开始扫描」检查本机自启动项；不会读取或修改任何配置，直到你主动开始。"
+                }),
             );
         };
         panel = panel

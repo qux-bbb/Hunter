@@ -91,9 +91,16 @@ fn open_root_window(
     cx: &mut TestAppContext,
     report: ScanReport,
 ) -> (WindowHandle<Root>, Entity<HunterApp>) {
+    open_root_window_from(cx, Some(report))
+}
+
+fn open_root_window_from(
+    cx: &mut TestAppContext,
+    report: Option<ScanReport>,
+) -> (WindowHandle<Root>, Entity<HunterApp>) {
     let mut content = None;
     let handle = cx.open_window(size(px(1280.), px(840.)), |window, cx| {
-        let view = cx.new(|cx| HunterApp::new(window, cx, Some(report)));
+        let view = cx.new(|cx| HunterApp::new(window, cx, report));
         content = Some(view.clone());
         Root::new(view, window, cx)
     });
@@ -102,6 +109,20 @@ fn open_root_window(
 
 fn test_context() -> TestAppContext {
     TestAppContext::build(TestDispatcher::new(0), Some("hunter_ui_test"))
+}
+
+#[test]
+fn opening_without_report_does_not_scan_automatically() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window_from(&mut cx, None);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(app.read(cx).scan_is_idle());
+        assert!(app.read(cx).report().is_none());
+        assert!(window.find("start-scan").visible());
+    })
+    .unwrap();
 }
 
 #[test]
