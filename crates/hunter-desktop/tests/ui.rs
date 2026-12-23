@@ -1,0 +1,173 @@
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Entity, TestAppContext, TestDispatcher, WindowHandle, px, size};
+use hunter_ai::Privacy;
+use hunter_core::{
+    Coverage, CoverageStatus, Fact, Finding, LaunchSpec, ScanReport, Scope, Severity, SourceKind,
+    StartupEntry,
+};
+use hunter_desktop::app::HunterApp;
+use hunter_desktop::view_model::{CategoryFilter, detail_for};
+use serde_json::json;
+
+fn fixture_report() -> ScanReport {
+    let mut report = ScanReport::empty("windows", 1_735_000_000);
+    report.entries.push(StartupEntry {
+        id: "E0001".into(),
+        source: SourceKind::RegistryRun,
+        scope: Scope::User,
+        name: "Hidden Temp Tool".into(),
+        description: "fixture".into(),
+        origin: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Demo".into(),
+        enabled: true,
+        launch: LaunchSpec {
+            command_line: r"C:\Users\demo\AppData\Local\Temp\demo.exe".into(),
+            executable: Some(r"C:\Users\demo\AppData\Local\Temp\demo.exe".into()),
+            arguments: vec![],
+            working_directory: None,
+            targets: vec![],
+        },
+        metadata: Default::default(),
+    });
+    report.entries.push(StartupEntry {
+        id: "E0002".into(),
+        source: SourceKind::SystemdService,
+        scope: Scope::System,
+        name: "example.service".into(),
+        description: "fixture".into(),
+        origin: "/etc/systemd/system/example.service".into(),
+        enabled: true,
+        launch: LaunchSpec {
+            command_line: "/opt/example/bin/server".into(),
+            executable: Some("/opt/example/bin/server".into()),
+            arguments: vec![],
+            working_directory: None,
+            targets: vec![],
+        },
+        metadata: Default::default(),
+    });
+    report.facts.push(Fact {
+        id: "F0001".into(),
+        entry_id: Some("E0001".into()),
+        kind: "path.hidden".into(),
+        summary: "目标带隐藏属性".into(),
+        evidence: "fixture".into(),
+        data: json!({"reasons": ["隐藏属性"]}),
+    });
+    report.facts.push(Fact {
+        id: "F0002".into(),
+        entry_id: Some("E0001".into()),
+        kind: "path.temp".into(),
+        summary: "目标位于临时目录".into(),
+        evidence: "fixture".into(),
+        data: json!({}),
+    });
+    report.findings.push(Finding {
+        id: "K0001".into(),
+        rule_id: "HUNTER-TEMP-002".into(),
+        rule_version: 1,
+        title: "临时目录中的隐藏启动目标".into(),
+        severity: Severity::High,
+        category: "temp".into(),
+        entry_ids: vec!["E0001".into()],
+        fact_ids: vec!["F0001".into(), "F0002".into()],
+        summary: "fixture finding".into(),
+        explanation: "fixture explanation".into(),
+        benign_explanations: vec!["正常安装器也可能如此".into()],
+        next_steps: vec!["核对来源".into()],
+    });
+    report.coverage.push(Coverage {
+        source: "fixture".into(),
+        important: true,
+        status: CoverageStatus::Complete,
+        checked: 2,
+        note: "fixture complete".into(),
+    });
+    report.refresh_summary();
+    report
+}
+
+fn open_root_window(
+    cx: &mut TestAppContext,
+    report: ScanReport,
+) -> (WindowHandle<Root>, Entity<HunterApp>) {
+    let mut content = None;
+    let handle = cx.open_window(size(px(1280.), px(840.)), |window, cx| {
+        let view = cx.new(|cx| HunterApp::new(window, cx, Some(report)));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    (handle, content.expect("window builder ran"))
+}
+
+fn test_context() -> TestAppContext {
+    TestAppContext::build(TestDispatcher::new(0), Some("hunter_ui_test"))
+}
+
+#[test]
+fn filters_select_rows_and_survive_empty_categories() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window(&mut cx, fixture_report());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0001"));
+        assert!(window.find("rescan").visible());
+        window.click("chip-category-scheduled_task", cx);
+        assert_eq!(app.read(cx).active_category(), CategoryFilter::Tasks);
+        assert_eq!(app.read(cx).selected_entry(), None);
+        window.render_frame(cx);
+        window.click("chip-category-hidden", cx);
+        assert_eq!(app.read(cx).active_category(), CategoryFilter::Hidden);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0001"));
+        window.render_frame(cx);
+        window.click("chip-category-all", cx);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0001"));
+        window.render_frame(cx);
+        window.click("entry-row-1", cx);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0002"));
+        let detail = detail_for(app.read(cx).report().unwrap(), "E0002").unwrap();
+        assert_eq!(detail.name, "example.service");
+    })
+    .unwrap();
+}
+
+#[test]
+fn typing_in_search_filters_through_the_kit_input() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window(&mut cx, fixture_report());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("search", cx);
+        window.input("systemd", cx);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0002"));
+    })
+    .unwrap();
+}
+
+#[test]
+fn ai_panel_only_exposes_send_after_local_preview_is_prepared() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window(&mut cx, fixture_report());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-ai", cx);
+        window.render_frame(cx);
+        assert!(app.read(cx).ai_is_open());
+        window.click("prepare-ai", cx);
+        let preview = app
+            .read(cx)
+            .ai_preview()
+            .cloned()
+            .expect("preview prepared");
+        assert!(preview.included_fact_ids.contains(&"F0001".to_string()));
+        assert!(preview.preview.contains("F0001"));
+        window.render_frame(cx);
+        window.click("toggle-privacy", cx);
+        assert_eq!(app.read(cx).privacy_mode(), Privacy::Detailed);
+        assert!(app.read(cx).ai_preview().is_none());
+    })
+    .unwrap();
+}

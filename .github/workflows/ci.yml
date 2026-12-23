@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-build-package:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            package: .\scripts\package-windows.ps1 -NoBuild
+          - os: ubuntu-latest
+            package: bash scripts/package-linux.sh -NoBuild
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux GUI build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libxrandr-dev libxi-dev libfontconfig1-dev libvulkan-dev
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test -p hunter-core -p hunter-ai -p hunter-cli
+      - run: cargo test -p hunter-desktop --lib --test ui
+      - run: cargo build --release -p hunter-cli -p hunter-desktop
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: .\scripts\package-windows.ps1 -NoBuild
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: bash scripts/package-linux.sh -NoBuild
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hunter-${{ runner.os }}-x64
+          path: dist/*
+          if-no-files-found: error

@@ -1,0 +1,675 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hunter_core::collectors::command::make_launch;
+use hunter_core::collectors::linux::{LinuxRoots, collect_linux};
+use hunter_core::model::{
+    CollectedEntry, Collection, EntryFact, LaunchSpec, Scope, SourceKind, StartupEntry, TargetRole,
+};
+use hunter_core::pe::PeImports;
+#[cfg(windows)]
+use hunter_core::probe::hidden_exclusion_reason;
+use hunter_core::probe::{
+    DllCandidate, EnvironmentInfo, PathObservation, PeInspection, PeObservation, Probe,
+    SignatureState, SystemProbe,
+};
+use hunter_core::{Severity, scan_with};
+
+struct FakeProbe {
+    observations: HashMap<String, PathObservation>,
+    pe: HashMap<String, PeObservation>,
+}
+
+impl Probe for FakeProbe {
+    fn observe_path(&self, path: &Path, _env: &EnvironmentInfo) -> PathObservation {
+        self.observations
+            .get(&path.to_string_lossy().to_string())
+            .cloned()
+            .unwrap_or_else(|| missing(path))
+    }
+
+    fn inspect_pe(&self, path: &Path, _watch: &[String]) -> PeInspection {
+        self.pe
+            .get(&path.to_string_lossy().to_string())
+            .cloned()
+            .map(PeInspection::Parsed)
+            .unwrap_or(PeInspection::NotPe)
+    }
+
+    fn signature(&self, path: &Path) -> SignatureState {
+        let key = path.to_string_lossy().to_string();
+        if key.contains("unsigned") {
+            SignatureState::Invalid
+        } else if key.contains("signed") {
+            SignatureState::Valid
+        } else {
+            SignatureState::Unknown
+        }
+    }
+}
+
+fn missing(path: &Path) -> PathObservation {
+    PathObservation {
+        display_path: path.to_string_lossy().to_string(),
+        exists: false,
+        is_dir: false,
+        canonical: None,
+        hidden_reasons: vec![],
+        denied_reason: None,
+        error: None,
+        temp_root: None,
+        in_windows_dir: false,
+        dir_writable: None,
+        parent_writable: None,
+    }
+}
+
+fn entry(
+    source: SourceKind,
+    name: &str,
+    command: &str,
+    targets: Vec<hunter_core::LaunchTarget>,
+) -> StartupEntry {
+    let mut launch = LaunchSpec {
+        command_line: command.into(),
+        executable: targets
+            .iter()
+            .find(|target| target.role == TargetRole::Executable)
+            .map(|target| target.path.clone()),
+        arguments: vec![],
+        working_directory: None,
+        targets,
+    };
+    if launch.executable.is_none() {
+        launch.executable = Some(command.into());
+    }
+    StartupEntry {
+        id: String::new(),
+        source,
+        scope: Scope::System,
+        name: name.into(),
+        description: String::new(),
+        origin: format!("fixture:{name}"),
+        enabled: true,
+        launch,
+        metadata: Default::default(),
+    }
+}
+
+fn target(path: &str, role: TargetRole) -> hunter_core::LaunchTarget {
+    hunter_core::LaunchTarget {
+        path: path.into(),
+        role,
+        reason: "fixture".into(),
+    }
+}
+
+fn path_observation(path: &str) -> PathObservation {
+    PathObservation {
+        display_path: path.into(),
+        exists: true,
+        is_dir: false,
+        canonical: Some(PathBuf::from(path)),
+        hidden_reasons: vec![],
+        denied_reason: None,
+        error: None,
+        temp_root: None,
+        in_windows_dir: false,
+        dir_writable: None,
+        parent_writable: None,
+    }
+}
+
+fn build_fake_report() -> hunter_core::ScanReport {
+    let temp = r"C:\Temp\hidden-tool.exe";
+    let signed = r"C:\Apps\signed-app.exe";
+    let denied = r"C:\Locked\entry.exe";
+    let missing_path = r"C:\Missing\gone.exe";
+    let system_path = r"C:\Windows\System32\system.exe";
+
+    let mut temp_obs = path_observation(temp);
+    temp_obs.hidden_reasons = vec!["隐藏属性：hidden-tool.exe".into()];
+    temp_obs.temp_root = Some(PathBuf::from(r"C:\Temp"));
+    let mut signed_obs = path_observation(signed);
+    signed_obs.parent_writable = Some(true);
+    let mut denied_obs = path_observation(denied);
+    denied_obs.denied_reason = Some("拒绝访问".into());
+    let mut system_obs = path_observation(system_path);
+    system_obs.in_windows_dir = true;
+
+    let observations = HashMap::from([
+        (temp.into(), temp_obs),
+        (signed.into(), signed_obs),
+        (denied.into(), denied_obs),
+        (missing_path.into(), missing(Path::new(missing_path))),
+        (system_path.into(), system_obs),
+    ]);
+    let pe = HashMap::from([(
+        signed.to_string(),
+        PeObservation {
+            imports: PeImports {
+                imports: vec!["VERSION.dll".into()],
+                delay_imports: vec![],
+            },
+            candidates: vec![DllCandidate {
+                name: "version.dll".into(),
+                path: r"C:\Apps\version.dll".into(),
+                signature: SignatureState::Invalid,
+                imported: true,
+                watched: false,
+            }],
+        },
+    )]);
+    let probe = FakeProbe { observations, pe };
+    let env = EnvironmentInfo {
+        temp_dirs: vec![PathBuf::from(r"C:\Temp")],
+        windows_dir: Some(PathBuf::from(r"C:\Windows")),
+        env: vec![],
+        hidden_exclusions: vec![],
+    };
+
+    let task = CollectedEntry::new(entry(
+        SourceKind::ScheduledTask,
+        r"\Vendor\Updater",
+        r"powershell.exe -NoProfile -EncodedCommand SQBFAFgA",
+        vec![target(r"C:\Temp\hidden-tool.exe", TargetRole::Executable)],
+    ))
+    .with_fact(EntryFact::new("task.hidden", "Hidden=true", "fixture"))
+    .with_fact(EntryFact::new(
+        "task.high_privilege",
+        "HighestAvailable",
+        "fixture",
+    ))
+    .with_fact(EntryFact::new(
+        "task.encoded_command",
+        "encoded command preview",
+        "fixture",
+    ))
+    .with_fact(EntryFact::new(
+        "task.action_script_host",
+        "powershell",
+        "fixture",
+    ));
+    let builtin = CollectedEntry::new(entry(
+        SourceKind::ScheduledTask,
+        r"\Microsoft\Windows\Maintenance\Demo",
+        r"powershell.exe -File C:\Windows\System32\maintenance.ps1",
+        vec![target(
+            r"C:\Windows\System32\maintenance.ps1",
+            TargetRole::Script,
+        )],
+    ))
+    .with_fact(EntryFact::new("task.hidden", "Hidden=true", "fixture"))
+    .with_fact(EntryFact::new(
+        "task.high_privilege",
+        "HighestAvailable",
+        "fixture",
+    ));
+
+    let collection = Collection {
+        entries: vec![
+            CollectedEntry::new(entry(
+                SourceKind::RegistryRun,
+                "HiddenTemp",
+                temp,
+                vec![target(temp, TargetRole::Executable)],
+            )),
+            CollectedEntry::new(entry(
+                SourceKind::Service,
+                "SignedApp",
+                signed,
+                vec![
+                    target(signed, TargetRole::Executable),
+                    target(r"C:\Apps\version.dll", TargetRole::Module),
+                ],
+            )),
+            CollectedEntry::new(entry(
+                SourceKind::RegistryRun,
+                "Denied",
+                denied,
+                vec![target(denied, TargetRole::Executable)],
+            )),
+            CollectedEntry::new(entry(
+                SourceKind::RegistryRun,
+                "Missing",
+                missing_path,
+                vec![target(missing_path, TargetRole::Executable)],
+            )),
+            CollectedEntry::new(entry(
+                SourceKind::Service,
+                "WindowsBinary",
+                system_path,
+                vec![target(system_path, TargetRole::Executable)],
+            )),
+            task,
+            builtin,
+        ],
+        coverage: vec![],
+    };
+    scan_with(collection, &env, &probe, &[], "fixture", 1_700_000_000)
+}
+
+#[test]
+fn six_anomaly_categories_produce_traceable_leads_without_flagging_missing_or_builtin_tasks() {
+    let report = build_fake_report();
+    let by_rule = |rule: &str| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == rule)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        by_rule("HUNTER-TEMP-002")
+            .iter()
+            .any(|finding| finding.severity == Severity::High)
+    );
+    assert!(!by_rule("HUNTER-HIDDEN-001").is_empty());
+    assert!(by_rule("HUNTER-ACCESS-001").len() == 1);
+    let dll = by_rule("HUNTER-DLL-001");
+    assert_eq!(dll.len(), 1);
+    assert_eq!(dll[0].severity, Severity::High);
+    let tasks = by_rule("HUNTER-TASK-001");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].severity, Severity::High);
+    let builtin_name = r"\Microsoft\Windows\Maintenance\Demo";
+    let builtin_entry = report
+        .entries
+        .iter()
+        .find(|entry| entry.name == builtin_name)
+        .unwrap();
+    assert!(report.findings_for(&builtin_entry.id).next().is_none());
+    assert!(
+        !by_rule("HUNTER-TASK-002")
+            .iter()
+            .any(|finding| finding.summary.contains("Maintenance"))
+    );
+
+    let missing_entry = report
+        .entries
+        .iter()
+        .find(|entry| entry.name == "Missing")
+        .unwrap();
+    assert!(report.findings_for(&missing_entry.id).next().is_none());
+    let windows_entry = report
+        .entries
+        .iter()
+        .find(|entry| entry.name == "WindowsBinary")
+        .unwrap();
+    assert!(report.entry_flag(&windows_entry.id, "path.windows_dir"));
+    assert_eq!(report.summary.windows_dir_entries, 1);
+    for finding in &report.findings {
+        assert!(!finding.fact_ids.is_empty());
+        assert!(!finding.entry_ids.is_empty());
+        for fact_id in &finding.fact_ids {
+            assert!(report.facts.iter().any(|fact| &fact.id == fact_id));
+        }
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!("hunter-{tag}-{}-{id}", std::process::id()));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+#[cfg(windows)]
+fn mark_hidden(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN).unwrap() };
+}
+
+#[cfg(not(windows))]
+fn mark_hidden(_path: &Path) {}
+
+#[test]
+fn real_probe_detects_hidden_target_in_temp_without_modifying_it() {
+    let root = unique_dir("hidden");
+    let file = root.join(".hidden-tool");
+    fs::write(&file, b"fixture-must-not-change").unwrap();
+    // Unix uses a dot-prefixed basename. Windows needs the real FILE_ATTRIBUTE_HIDDEN
+    // bit, which also verifies that we report a hidden target itself.
+    mark_hidden(&file);
+    let before = fs::read(&file).unwrap();
+    let entry = entry(
+        SourceKind::XdgAutostart,
+        "hidden-fixture",
+        &file.to_string_lossy(),
+        vec![target(&file.to_string_lossy(), TargetRole::Executable)],
+    );
+    let collection = Collection {
+        entries: vec![CollectedEntry::new(entry)],
+        coverage: vec![],
+    };
+    let env = EnvironmentInfo {
+        temp_dirs: vec![root.clone()],
+        windows_dir: None,
+        env: vec![],
+        hidden_exclusions: vec![],
+    };
+    let report = scan_with(collection, &env, &SystemProbe, &[], "fixture", 1);
+    assert!(report.facts.iter().any(|fact| fact.kind == "path.hidden"));
+    assert!(report.facts.iter().any(|fact| fact.kind == "path.temp"));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "HUNTER-TEMP-002")
+    );
+    let hidden_finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "HUNTER-HIDDEN-001")
+        .expect("a hidden target file itself is a finding");
+    assert_eq!(hidden_finding.severity, Severity::High);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn hidden_target_in_an_excluded_path_is_an_info_fact_not_a_finding() {
+    let root = unique_dir("hidden-excluded");
+    let file = root.join(".hidden-excluded-tool");
+    fs::write(&file, b"fixture").unwrap();
+    mark_hidden(&file);
+    let entry = entry(
+        SourceKind::XdgAutostart,
+        "excluded-hidden-fixture",
+        &file.to_string_lossy(),
+        vec![target(&file.to_string_lossy(), TargetRole::Executable)],
+    );
+    let collection = Collection {
+        entries: vec![CollectedEntry::new(entry)],
+        coverage: vec![],
+    };
+    let env = EnvironmentInfo {
+        temp_dirs: vec![],
+        windows_dir: None,
+        env: vec![],
+        hidden_exclusions: vec![root.clone()],
+    };
+    let report = scan_with(collection, &env, &SystemProbe, &[], "fixture", 1);
+    assert!(
+        report
+            .facts
+            .iter()
+            .any(|fact| fact.kind == "path.hidden_excluded"),
+        "excluded hidden file should remain visible as an informational fact"
+    );
+    assert!(!report.facts.iter().any(|fact| fact.kind == "path.hidden"));
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id.starts_with("HUNTER-HIDDEN"))
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn protected_windows_package_paths_are_builtin_hidden_exclusions() {
+    let env = EnvironmentInfo {
+        temp_dirs: vec![],
+        windows_dir: Some(PathBuf::from(r"C:\Windows")),
+        env: vec![("ProgramFiles".into(), r"C:\Program Files".into())],
+        hidden_exclusions: vec![],
+    };
+    let store_file =
+        path_observation(r"C:\Program Files\WindowsApps\Vendor.App_1.0_x64__abc\Vendor\app.exe");
+    let store_reason =
+        hidden_exclusion_reason(Path::new(&store_file.display_path), &store_file, &env)
+            .expect("WindowsApps is a built-in exclusion");
+    assert!(store_reason.contains("WindowsApps"), "{store_reason}");
+
+    let component_file = path_observation(r"C:\Windows\WinSxS\amd64_demo\app.exe");
+    assert!(
+        hidden_exclusion_reason(
+            Path::new(&component_file.display_path),
+            &component_file,
+            &env
+        )
+        .is_some_and(|reason| reason.contains("Windows 组件存储"))
+    );
+
+    let ordinary_system_file = path_observation(r"C:\Windows\System32\demo.exe");
+    assert!(
+        hidden_exclusion_reason(
+            Path::new(&ordinary_system_file.display_path),
+            &ordinary_system_file,
+            &env
+        )
+        .is_none(),
+        "ordinary Windows paths must not be excluded wholesale"
+    );
+
+    let profile_file = path_observation("/home/alice/.profile");
+    assert!(
+        hidden_exclusion_reason(Path::new(&profile_file.display_path), &profile_file, &env)
+            .is_some_and(|reason| reason.contains("用户登录环境点文件"))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn visible_startup_target_under_hidden_appdata_is_not_reported_as_hidden() {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = PathBuf::from(local_app_data).join(format!(
+        "hunter-visible-appdata-fixture-{}-{id}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("visible-tool.exe");
+    fs::write(&file, b"fixture").unwrap();
+
+    let observation = SystemProbe.observe_path(&file, &EnvironmentInfo::current());
+    let reasons = observation.hidden_reasons.clone();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(
+        reasons.is_empty(),
+        "hidden-by-default AppData must not be treated as a hidden startup lead: {reasons:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_dot_configuration_ancestors_are_normal_but_dot_target_is_hidden() {
+    let root = unique_dir("unix-dot-config");
+    let config_dir = root.join(".config/autostart");
+    fs::create_dir_all(&config_dir).unwrap();
+    let visible_target = config_dir.join("visible-tool");
+    fs::write(&visible_target, b"fixture").unwrap();
+    let hidden_target = root.join(".hidden-tool");
+    fs::write(&hidden_target, b"fixture").unwrap();
+
+    let env = EnvironmentInfo {
+        temp_dirs: vec![],
+        windows_dir: None,
+        env: vec![],
+        hidden_exclusions: vec![],
+    };
+    let visible_observation = SystemProbe.observe_path(&visible_target, &env);
+    let hidden_observation = SystemProbe.observe_path(&hidden_target, &env);
+    let visible_reasons = visible_observation.hidden_reasons.clone();
+    let hidden_reasons = hidden_observation.hidden_reasons.clone();
+    fs::remove_dir_all(&root).unwrap();
+
+    assert!(
+        visible_reasons.is_empty(),
+        "~/.config ancestors must not make a visible target hidden: {visible_reasons:?}"
+    );
+    assert!(
+        hidden_reasons
+            .iter()
+            .any(|reason| reason.starts_with("点前缀：")),
+        "a dot-prefixed target itself is still a hidden indicator"
+    );
+}
+
+#[test]
+fn command_launch_specs_cover_linux_scripts() {
+    let launch = make_launch(
+        "/usr/bin/python3",
+        "/opt/demo/run.py --background",
+        None,
+        None,
+    );
+    assert!(
+        launch
+            .targets
+            .iter()
+            .any(|target| target.role == TargetRole::Script && target.path == "/opt/demo/run.py")
+    );
+    assert!(
+        launch
+            .targets
+            .iter()
+            .any(|target| target.role == TargetRole::Executable)
+    );
+}
+
+#[test]
+fn linux_fixture_collects_systemd_xdg_cron_rc_local_and_sysv() {
+    let root = unique_dir("linux");
+    let etc = root.join("etc");
+    let run = root.join("run");
+    let usr_lib = root.join("usr/lib");
+    let home = root.join("home/demo");
+    let unit_dir = etc.join("systemd/system");
+    let wants = unit_dir.join("multi-user.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    fs::write(
+        unit_dir.join("demo.service"),
+        "[Unit]\nDescription=Demo service\n[Service]\nExecStart=/opt/demo/server --serve\n",
+    )
+    .unwrap();
+    fs::write(wants.join("demo.service"), b"").unwrap();
+    fs::write(
+        unit_dir.join("backup.timer"),
+        "[Unit]\nDescription=Backup timer\n[Timer]\nUnit=backup.service\nOnCalendar=hourly\n",
+    )
+    .unwrap();
+    fs::write(wants.join("backup.timer"), b"").unwrap();
+    fs::write(
+        unit_dir.join("backup.service"),
+        "[Service]\nExecStart=-/opt/backup/run.sh\n",
+    )
+    .unwrap();
+    let autostart = home.join(".config/autostart");
+    fs::create_dir_all(&autostart).unwrap();
+    fs::write(
+        autostart.join("demo.desktop"),
+        "[Desktop Entry]\nName=Demo Desktop\nExec=/opt/desktop/demo --minimized\nHidden=false\n",
+    )
+    .unwrap();
+    fs::create_dir_all(etc.join("cron.d")).unwrap();
+    fs::write(
+        etc.join("cron.d/demo"),
+        "# comment\n*/5 * * * * root /opt/cron/run --quiet\n",
+    )
+    .unwrap();
+    fs::create_dir_all(etc.join("rc.d")).unwrap();
+    fs::write(
+        etc.join("rc.local"),
+        "#!/bin/sh\n/opt/rc/local --start\nexit 0\n",
+    )
+    .unwrap();
+    fs::create_dir_all(etc.join("rc2.d")).unwrap();
+    fs::write(etc.join("rc2.d/S10demo"), b"init").unwrap();
+
+    let roots = LinuxRoots {
+        etc: etc.clone(),
+        run: run.clone(),
+        usr_lib: usr_lib.clone(),
+        home: Some(home),
+        var_spool_cron: root.join("var/spool/cron"),
+        systemd_system: vec![
+            etc.join("systemd/system"),
+            run.join("systemd/system"),
+            usr_lib.join("systemd/system"),
+        ],
+        systemd_user: vec![etc.join("systemd/user")],
+        etc_xdg_autostart: etc.join("xdg/autostart"),
+    };
+    let collection = collect_linux(&roots);
+    let names: Vec<(&str, &str)> = collection
+        .entries
+        .iter()
+        .map(|item| (item.entry.name.as_str(), item.entry.origin.as_str()))
+        .collect();
+    assert!(
+        collection
+            .entries
+            .iter()
+            .any(|item| item.entry.name == "demo.service")
+    );
+    assert!(
+        collection
+            .entries
+            .iter()
+            .any(|item| item.entry.name == "backup.timer")
+    );
+    assert!(
+        collection
+            .entries
+            .iter()
+            .any(|item| item.entry.name == "backup.service")
+    );
+    assert!(
+        collection
+            .entries
+            .iter()
+            .any(|item| item.entry.name == "Demo Desktop")
+    );
+    assert!(
+        collection
+            .entries
+            .iter()
+            .any(|item| item.entry.name == "*/5 * * * *"),
+        "cron entry missing; names: {:?}",
+        collection
+            .entries
+            .iter()
+            .map(|item| &item.entry.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        collection
+            .entries
+            .iter()
+            .any(|item| item.entry.source == SourceKind::RcLocal)
+    );
+    assert!(
+        collection
+            .entries
+            .iter()
+            .any(|item| item.entry.source == SourceKind::SysVInit)
+    );
+    assert!(
+        collection
+            .coverage
+            .iter()
+            .any(|coverage| coverage.source == "cron")
+    );
+    assert!(
+        names.len() >= 7,
+        "expected systemd, timer, XDG, cron, rc.local and SysV entries, got {names:?}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}

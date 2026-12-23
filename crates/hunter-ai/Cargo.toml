@@ -1,0 +1,16 @@
+[package]
+name = "hunter-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Opt-in evidence explanation for Hunter"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+hunter-core = { path = "../hunter-core" }

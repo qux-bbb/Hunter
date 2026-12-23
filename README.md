@@ -1,0 +1,134 @@
+# Hunter
+
+Hunter 是一个只读、证据优先的自启动排查工具，面向 Windows 和 Linux。它把分散在注册表、启动文件夹、服务、计划任务和 Linux 启动配置中的条目整理成统一报告，再检查隐藏属性、拒绝访问、临时目录、同目录 DLL 和异常计划任务。
+
+桌面端使用 **GPUI Kit 1.0.0**（上游 GPUI 后端），终端端与桌面端共享同一套 Rust 核心。发布物是压缩包，不需要安装，也不会把 Hunter 自己加入启动项。
+
+> Hunter 给出的是可核对的线索，不是恶意软件判决。覆盖不到的位置会明确显示为缺口。
+
+## 快速开始
+
+### Windows 便携包
+
+解压后直接运行，不需要管理员权限：
+
+```powershell
+.\hunter-cli.exe scan
+.\hunter-cli.exe scan --format json --output hunter-report.json
+.\hunter.exe
+.\hunter.exe hunter-report.json
+```
+
+### Linux 便携包
+
+```bash
+./hunter-cli scan
+./hunter-cli scan --format json --output hunter-report.json
+./hunter
+./hunter hunter-report.json
+```
+
+Linux 桌面端需要可用的 X11/Wayland、图形驱动与常见桌面运行库；终端扫描不依赖显示环境。详见 [发布与平台说明](docs/releasing.md)。
+
+## 能检查什么
+
+| 需求 | Hunter 的事实依据 |
+|---|---|
+| 隐藏文件 | 只看启动目标文件自身：Windows 文件带隐藏/系统属性，或 Linux 目标名带点前缀，命中时按**高优先级线索**处理。目录隐藏不参与，`AppData`、`ProgramData` 以及 `~/.config`、`~/.local` 等祖先不算。受保护系统包/组件路径、登录环境点文件和 `--exclude-hidden` 路径会排除，只保留为非线索事实。 |
+| 文件夹拒绝访问 | 对发现的启动目标和所在目录做只读探测；区分不存在、拒绝访问和其他错误。读不到的位置同时进入覆盖清单。 |
+| Temp 自启动 | 展开环境变量并跟随符号链接/目录联接点后，目标落在系统或用户临时目录。 |
+| 白加黑 / 同目录 DLL | 读取 PE 导入表和延迟导入表；若同目录存在同名 DLL，报告遮蔽候选、签名状态和目录写权限。也可用 `--watch-dll` 指定名称。 |
+| 奇怪的计划任务 | 展示隐藏、高权限、重复触发器、脚本宿主、编码命令和目标路径。只对事实组合给出线索；内置 Microsoft Windows 任务的“隐藏 + 高权限”按基线处理，不单独升级。 |
+| Windows 目录下的自启动项 | 可执行文件、服务 DLL、任务动作和脚本都检查是否位于 Windows 根目录；桌面端和 CLI 均有筛选。 |
+
+Windows 采集：HKLM/HKCU 的 Run、RunOnce、策略 Run 及 32/64 位视图，启动文件夹（解析 `.lnk` 目标），Winlogon Shell/Userinit/Taskman，自动启动的 Win32 服务及 `ServiceDll`，以及任务计划程序任务。普通用户无法列举 `System32\Tasks` 时，会回退到 `schtasks.exe /Query /XML` 枚举当前权限可见的任务，并保留“仍可能不完整”的说明。
+
+Linux 采集：系统与当前用户的 systemd 服务、定时器、socket/path 激活单元（读取 wants/requires 链接和 drop-in），XDG 自启动项，系统/用户 crontab 与 cron.d，rc.local，SysV `S*.d` 启动链接。仅采用只读文件访问，不执行发现的命令。
+
+## 终端
+
+```text
+hunter-cli scan [--format table|json|markdown] [--output FILE]
+                [--watch-dll version.dll]... [--filter CATEGORY]
+                [--exclude-hidden PATH]...
+                [--fail-on info|low|medium|high] [--require-complete]
+hunter-cli rules [--format text|json]
+hunter-cli ask --report REPORT.json --question "..." \
+               --endpoint https://api.example.test/v1 --model MODEL [--preview] [--detailed]
+```
+
+`--filter` 可取 `hidden`、`temp`、`access_denied`、`dll_shadow`、`dll_watch`、`scheduled_task`、`windows_dir` 等。`windows_dir` 返回清单而不是风险线索。
+
+`--exclude-hidden PATH` 可重复指定文件或目录；命中该范围的隐藏目标文件仍会写入 `path.hidden_excluded` 信息事实，但不再产生 `HUNTER-HIDDEN-001`。内置排除范围限于 Microsoft Store 的 `WindowsApps`、Windows 组件存储 `WinSxS`、驱动存储 `DriverStore\FileRepository`，以及 `.profile`、`.bash_profile`、`.xinitrc` 等登录环境点文件；不会整目录排除 `Windows\System32`、`AppData` 或临时目录。
+
+退出码：
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 扫描/命令完成，没有触发请求的阈值。 |
+| `1` | 有线索达到 `--fail-on` 指定的优先级。 |
+| `2` | 命令行用法错误（由 Clap 返回）。 |
+| `3` | 指定了 `--require-complete`，但重要来源存在覆盖缺口。 |
+| `4` | 报告读写或序列化失败。 |
+| `5` | 发送预览后用户未确认。 |
+| `6` | AI 请求失败；本地报告不受影响。 |
+
+覆盖缺口优先于命中阈值返回：先返回 `3`，再判断 `1`。默认情况下，即使有线索也返回 `0`，方便交互使用；自动化场景请显式使用阈值或完整性要求。
+
+## 桌面端
+
+- 顶部先显示启动项数量、高/中出现次数、覆盖缺口和 Windows 目录条目数；有缺口时始终显示横幅。
+- 左侧虚拟化列表只渲染可见区域，支持类别、来源、范围以及搜索筛选；切换筛选后选中项始终落在可见结果中。
+- 右侧详情同时显示原始配置、附加字段、规则解释、正常解释、下一步和逐条事实依据。
+- “打开报告…”读取 CLI 或桌面端导出的 JSON，用于离线复核；“导出 JSON + Markdown”把当前报告写入指定目录。
+- 扫描和 AI 请求在后台任务中执行。取消或发起新操作会使旧代次的结果失效，旧结果不会覆盖新界面。
+- 主题跟随 GPUI Kit 的明暗设置；主要操作和列表行具有可访问名称。
+
+## 可选 AI 助手
+
+基础扫描完全离线。AI 默认不调用，只有填写端点/模型/问题、点击“生成发送预览”并确认发送后才会联网。
+
+- 兼容 OpenAI 式 `/chat/completions` 接口，可连接云端或本机模型；远程端点必须 HTTPS，仅 `localhost`、`127.0.0.1`、`[::1]` 可用 HTTP。
+- 密钥只来自环境变量或当前窗口的密码输入框，不写入报告、日志或配置文件。命令行可用 `HUNTER_AI_ENDPOINT`、`HUNTER_AI_MODEL`、`HUNTER_AI_API_KEY`。
+- 默认只发送所选启动项及相关事实；未选择时发送完整报告的紧凑上下文，达到长度预算时明确列出省略数量。
+- 默认隐藏路径中的用户名，移除密码、令牌、Cookie、URL 凭据等；切换为“详细”仍会移除已识别的凭据。
+- 请求不包含工具定义。模型返回内容单独标为“未经验证的建议”，不能写入证据、改变规则结论或执行命令；回答中的 `F0001` 引用会与已提供的证据编号核对，未知编号会显示警告。
+
+限制和脱敏边界见 [隐私与 AI 说明](docs/privacy.md)。
+
+## 构建与测试
+
+需要 Rust stable（本仓库在 Rust 1.100.1 上验证）和 Windows 的 MSVC 构建工具，或 Linux 的系统图形/字体开发库。依赖版本由 `Cargo.lock` 固定，GPUI Kit 固定为 `=1.0.0`，不启用实验性的 GPUI Fast 后端。
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p hunter-cli -p hunter-desktop
+```
+
+UI 交互测试位于 `crates/hunter-desktop/tests/ui.rs`，使用 GPUI Kit 的 `test-support` 在无头窗口中渲染真实组件、点击筛选、输入搜索并打开 AI 预览。
+
+打包：
+
+```powershell
+.\scripts\package-windows.ps1
+```
+
+```bash
+bash scripts/package-linux.sh
+```
+
+产物在 `dist/`。脚本只构建压缩包和校验和，不会打标签或创建 GitHub Release。
+
+## 文档
+
+- [架构](docs/architecture.md)
+- [规则与事实](docs/rules.md)
+- [隐私与 AI](docs/privacy.md)
+- [发布与平台说明](docs/releasing.md)
+- [第三方组件](THIRD_PARTY_NOTICES.md)
+
+## 首版不包含
+
+完整磁盘查毒、内核驱动、WMI 事件订阅、进程内存、启动项删除/隔离、Linux 共享库劫持、跨时间基线比较，以及 macOS/ARM64 发布包。

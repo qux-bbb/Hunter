@@ -1,0 +1,22 @@
+[package]
+name = "hunter-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "GPUI Kit desktop interface for Hunter"
+
+[[bin]]
+name = "hunter"
+path = "src/main.rs"
+
+[dependencies]
+hunter-core = { path = "../hunter-core" }
+hunter-ai = { path = "../hunter-ai" }
+gpui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

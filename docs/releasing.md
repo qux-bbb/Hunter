@@ -1,0 +1,71 @@
+# 发布与平台说明
+
+## 版本约定
+
+当前初始版本是 `0.1.0`。版本号、Git 标签和 GitHub Release 的改动必须先得到用户明确同意。打包脚本只读取 `Cargo.toml` 中的版本并生成压缩包/校验和，不修改版本、不创建标签、不推送、不创建 Release。
+
+## Windows 构建与便携包
+
+要求：Rust stable、MSVC 构建工具、系统 WebView 无关（桌面端不依赖 WebView）。
+
+```powershell
+.\scripts\package-windows.ps1
+```
+
+生成的 `dist\Hunter-0.1.0-windows-x64.zip` 包含：
+
+- `hunter-cli.exe`：命令行程序；
+- `hunter.exe`：GPUI Kit 图形界面程序；
+- `README.md`、`docs\`、`LICENSE`、`THIRD_PARTY_NOTICES.md`。
+
+解压目录可直接运行；脚本不写注册表、不创建服务、不创建快捷方式。GPUI 使用图形驱动，不需要安装应用运行时。
+
+## Linux 构建与便携包
+
+在 x86_64 Linux 原生构建机上安装图形与字体开发依赖。Ubuntu 示例：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
+  libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+  libxrandr-dev libxi-dev libfontconfig1-dev libvulkan-dev
+cargo build --release -p hunter-cli -p hunter-desktop
+bash scripts/package-linux.sh -NoBuild   # 若脚本不带 -NoBuild，会先自动构建
+```
+
+脚本生成本地 `dist/Hunter-0.1.0-linux-x64.tar.gz` 和 SHA-256 校验和。需要 `x86_64` 架构和常见的 X11/Wayland、Vulkan/OpenGL、字体与桌面运行库；不同发行版的包名不同，这里不包含系统库。解压后可直接运行两个程序，不需要 root 安装，也不需要 systemd 服务。
+
+## 自动化矩阵
+
+`.github/workflows/ci.yml` 在 `windows-latest` 和 `ubuntu-latest` 上分别：
+
+1. 检查格式、Clippy 和核心/CLI/AI 测试；
+2. 用 GPUI Kit `test-support` 运行无头桌面交互测试；
+3. 构建 release 二进制并调用对应平台的打包脚本；
+4. 上传 `dist/` 产物作为 workflow artifact（不会创建 GitHub Release）。
+
+当前工作区在 Windows 上生成并验证了压缩包。Linux 目标通过了纯 Rust 核心的交叉 `cargo check`；Linux 桌面/打包需要在 Linux 原生依赖上运行，由 CI 或 Linux 构建机完成。当前 Windows 构建机没有 Linux C 工具链和本地 Linux 发行版，因此本机没有生成 Linux 二进制的最终压缩包。
+
+## 权限与覆盖
+
+- 普通权限即可运行。Windows 任务目录可能拒绝访问；Hunter 会尝试通过任务计划程序读取当前权限可见的任务，并把“可能仍有不可见任务”保留为部分覆盖。
+- Windows 服务读取的是注册表启动配置，不包括内核驱动和按需启动服务；`Winlogon` 不包含 Notify 包；WMI 持久化不在当前范围。
+- Linux systemd 采集依据文件系统链接和 drop-in，不调用每个用户的 systemd 管理器，也不模拟发行版全部 preset；普通用户可能无法读取其他用户的 crontab。
+- 受限读取通过 `coverage` 降级，不会静默当作已检查。
+
+## GPUI Kit 依赖策略
+
+- 固定 `gpui-kit = "=1.0.0"`，`Cargo.lock` 随仓库保存。
+- 只通过 `gpui-kit` 门面使用 GPUI/基础层/组件；不额外依赖另一套上游 GPUI。
+- 默认使用固定上游 GPUI 后端，不启用实验性 `gpui-fast`、WebView 或 JavaScript 扩展运行时。
+- 升级 GPUI Kit 或任何会改变依赖图的改动，需要重新运行无头 UI 测试和两平台构建。
+
+## 已知限制
+
+- 不提供启动项删除、隔离、提权执行或自动修复。
+- DLL 规则只分析静态导入表和一层同目录文件，不能证明 DLL 在运行时实际加载。
+- Windows 目录可写性当前为未知，未生成 `path.parent_writable`。
+- systemd 配置解析覆盖常见服务/定时器/激活单元与 drop-in，但不是完整 systemd 语义模拟器。
+- 旧 Linux 发行版使用非 systemd init、runit、OpenRC 时只检查 XDG/cron/rc.local/SysV 可见项，其他来源属于覆盖之外。
+- 目前不生成 ARM64、macOS 或其他 Linux 架构的产物。
