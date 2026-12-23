@@ -16,9 +16,12 @@
 
 - `hunter-cli.exe`：命令行程序；
 - `hunter.exe`：GPUI Kit 图形界面程序；
+- `assets\`：Hunter 原创图标（SVG、PNG 与多尺寸 Windows ICO）；
 - `README.md`、`docs\`、`LICENSE`、`THIRD_PARTY_NOTICES.md`。
 
 解压目录可直接运行；脚本不写注册表、不创建服务、不创建快捷方式。GPUI 使用图形驱动，不需要安装应用运行时。
+
+Windows 资源脚本 `crates/hunter-desktop/hunter.ico.rc` 把 `assets/hunter.ico` 嵌入 `hunter.exe`。图标由 `scripts/generate-icon.py` 使用 Pillow/numpy 本地生成；重建后应同步提交 `assets/`。Linux 窗口从 256px PNG 设置图标，归档同时保留 SVG 作为可缩放的桌面/文档资源。
 
 ## Linux 构建与便携包
 

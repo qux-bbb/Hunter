@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -102,6 +102,17 @@ fn shorten(value: &str, limit: usize) -> String {
     } else {
         clean
     }
+}
+
+fn embedded_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/hunter-64.png").to_vec(),
+        ))
+    })
+    .clone()
 }
 
 fn badge(text: &str, bg: Rgba, fg: Rgba) -> Div {
@@ -662,7 +673,7 @@ impl Render for HunterApp {
 impl HunterApp {
     fn render_header(&self, cx: &mut Context<Self>, p: Palette) -> Div {
         let scanning = matches!(self.scan_state, ScanState::Scanning);
-        let mut left = div()
+        let mut identity = div()
             .flex()
             .flex_col()
             .gap_1()
@@ -679,16 +690,19 @@ impl HunterApp {
                     .child("跨平台只读自启动排查 · 线索不是结论，覆盖缺口不能被忽略"),
             );
         if let Some(report) = &self.report {
-            left = left.child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child(SharedString::from(format!(
-                        "{} · 规则集 {} · 报告格式 v{}",
-                        report.platform, report.ruleset_version, report.schema_version
-                    ))),
-            );
+            identity = identity.child(div().text_xs().text_color(p.muted).child(
+                SharedString::from(format!(
+                    "{} · 规则集 {} · 报告格式 v{}",
+                    report.platform, report.ruleset_version, report.schema_version
+                )),
+            ));
         }
+        let left = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(img(embedded_icon()).size(px(58.)).flex_none())
+            .child(identity);
         let mut actions = div().flex().items_center().gap_2();
         if scanning {
             actions = actions.child(
@@ -1552,11 +1566,23 @@ pub fn run(initial_report: Option<ScanReport>) {
                 window_min_size: Some(size(px(1040.), px(680.))),
                 ..Default::default()
             };
+            #[cfg(target_os = "linux")]
+            let options = WindowOptions {
+                icon: window_icon(),
+                ..options
+            };
             open_window(options, cx, move |window, cx| {
                 cx.new(|cx| HunterApp::new(window, cx, initial_report))
             })
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(target_os = "linux")]
+fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    let bytes = include_bytes!("../../../assets/hunter-256.png");
+    let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+    Some(Arc::new(decoded))
 }
 
 /// Helper used by view tests and kept public for a future "select all" action.

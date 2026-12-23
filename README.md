@@ -1,8 +1,12 @@
 # Hunter
 
+<img src="assets/hunter-256.png" width="128" height="128" alt="Hunter 图标">
+
 Hunter 是一个只读、证据优先的自启动排查工具，面向 Windows 和 Linux。它把分散在注册表、启动文件夹、服务、计划任务和 Linux 启动配置中的条目整理成统一报告，再检查隐藏属性、拒绝访问、临时目录、同目录 DLL 和异常计划任务。
 
 桌面端使用 **GPUI Kit 1.0.0**（上游 GPUI 后端），终端端与桌面端共享同一套 Rust 核心。发布物是压缩包，不需要安装，也不会把 Hunter 自己加入启动项。
+
+图标为 Hunter 原创：深色圆角方块中的冰白 `H`、青色扫描桥与琥珀色聚焦透镜。Windows 可执行文件嵌入多尺寸 `.ico`；Linux 窗口读取 256px PNG；界面标题使用 64px PNG。图标源与生成脚本位于 `assets/` 和 `scripts/generate-icon.py`。
 
 > Hunter 给出的是可核对的线索，不是恶意软件判决。覆盖不到的位置会明确显示为缺口。
 

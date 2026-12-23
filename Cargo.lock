@@ -3521,9 +3521,11 @@ dependencies = [
 name = "hunter-desktop"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "hunter-ai",
  "hunter-core",
+ "image",
  "serde",
  "serde_json",
 ]

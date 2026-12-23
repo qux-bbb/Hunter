@@ -54,6 +54,7 @@ for file in README.md LICENSE THIRD_PARTY_NOTICES.md Cargo.lock; do
   cp "$file" "$STAGE/$file"
 done
 cp -R docs/. "$STAGE/docs/"
+cp -R assets "$STAGE/assets"
 
 tar -C "$STAGE" -czf "$ARCHIVE" .
 (
