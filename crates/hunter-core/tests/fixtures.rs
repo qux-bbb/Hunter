@@ -42,6 +42,31 @@ struct WatchSigners {
     exe_cert_sha256: Option<&'static str>,
 }
 
+struct RootExecutableProbe {
+    signature: SignatureInspection,
+}
+
+impl Probe for RootExecutableProbe {
+    fn observe_path(&self, path: &Path, _env: &EnvironmentInfo) -> PathObservation {
+        path_observation(&path.to_string_lossy())
+    }
+
+    fn inspect_pe(&self, _path: &Path, _watch: &[String]) -> PeInspection {
+        PeInspection::Parsed(PeObservation {
+            imports: PeImports::default(),
+            candidates: vec![],
+        })
+    }
+
+    fn signature(&self, _path: &Path) -> SignatureState {
+        self.signature.state
+    }
+
+    fn signature_inspection(&self, _path: &Path) -> SignatureInspection {
+        self.signature.clone()
+    }
+}
+
 impl Probe for WatchProbe {
     fn observe_path(&self, path: &Path, _env: &EnvironmentInfo) -> PathObservation {
         path_observation(&path.to_string_lossy())
@@ -531,6 +556,90 @@ fn windows_directory_listing_only_has_existing_executables_directly_in_the_root(
         !report.entry_flag(&subdir.id, "path.windows_dir"),
         "System32 and deeper descendants must not be treated as the Windows root directory"
     );
+}
+
+fn scan_windows_root_executable(signature: SignatureInspection) -> hunter_core::ScanReport {
+    let path = r"C:\Windows\app.exe";
+    let entry = entry(
+        SourceKind::RegistryRun,
+        "RootApp",
+        path,
+        vec![target(path, TargetRole::Executable)],
+    );
+    scan_with(
+        Collection {
+            entries: vec![CollectedEntry::new(entry)],
+            coverage: vec![],
+        },
+        &EnvironmentInfo {
+            temp_dirs: vec![],
+            windows_dir: Some(PathBuf::from(r"C:\Windows")),
+            env: vec![],
+            hidden_exclusions: vec![],
+        },
+        &RootExecutableProbe { signature },
+        &[],
+        "fixture",
+        1_700_000_000,
+    )
+}
+
+#[test]
+fn microsoft_signed_windows_root_executables_are_system_baseline() {
+    for signer in [
+        "Microsoft Corporation",
+        "Microsoft Windows",
+        "MICROSOFT WINDOWS PUBLISHER.",
+    ] {
+        let report = scan_windows_root_executable(SignatureInspection {
+            state: SignatureState::Valid,
+            signer: Some(signer.into()),
+            signer_cert_sha256: Some("a".repeat(64)),
+        });
+        assert!(
+            !report
+                .facts
+                .iter()
+                .any(|fact| fact.kind == "path.windows_dir"),
+            "Microsoft-signed Windows root executable should be baseline: {signer}"
+        );
+        assert_eq!(report.summary.windows_dir_entries, 0);
+        assert!(report.facts.iter().any(|fact| fact.kind == "pe.signature"));
+    }
+
+    for (state, signer, label) in [
+        (SignatureState::Valid, Some("Contoso Ltd."), "third party"),
+        (SignatureState::Valid, None, "missing publisher"),
+        (
+            SignatureState::Invalid,
+            Some("Microsoft Windows"),
+            "invalid",
+        ),
+        (
+            SignatureState::Unsigned,
+            Some("Microsoft Windows"),
+            "unsigned",
+        ),
+        (
+            SignatureState::Unknown,
+            Some("Microsoft Windows"),
+            "unknown",
+        ),
+    ] {
+        let report = scan_windows_root_executable(SignatureInspection {
+            state,
+            signer: signer.map(str::to_string),
+            signer_cert_sha256: None,
+        });
+        assert!(
+            report
+                .facts
+                .iter()
+                .any(|fact| fact.kind == "path.windows_dir"),
+            "{label} root executable must remain listed"
+        );
+        assert_eq!(report.summary.windows_dir_entries, 1, "{label}");
+    }
 }
 
 #[test]

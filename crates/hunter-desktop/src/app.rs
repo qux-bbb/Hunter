@@ -834,7 +834,7 @@ impl HunterApp {
                 p,
             ))
             .child(self.stat(
-                "Windows 根目录程序",
+                "Windows 根目录非系统程序",
                 report.summary.windows_dir_entries,
                 p.accent,
                 p,

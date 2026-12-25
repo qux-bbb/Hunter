@@ -1,6 +1,6 @@
 # 规则与事实
 
-规则集版本：`2026.12.6`，规则实现版本：`1`。优先级 `high / medium / low / info` 表示人工核对顺序，不是恶意概率。
+规则集版本：`2026.12.7`，规则实现版本：`1`。优先级 `high / medium / low / info` 表示人工核对顺序，不是恶意概率。
 
 | 规则 | 默认优先级 | 触发事实 | 关键限制 |
 |---|---|---|---|
@@ -44,10 +44,12 @@
 
 ## Windows 根目录可执行程序
 
-- `path.windows_dir` 用于 `windows_dir` 清单、桌面端“Windows 根目录程序”筛选及对应计数，只在目标同时满足以下条件时生成：
+- `path.windows_dir` 用于 `windows_dir` 清单、桌面端“Windows 根目录非系统程序”筛选及对应计数，只在目标同时满足以下条件时生成：
   1. 目标路径直接位于 `%SystemRoot%` 这一层（原始路径或解析后的规范路径的父目录等于 Windows 根目录）；
   2. 启动目标角色为 `executable`；
   3. 目标实际存在且不是目录。
+- 系统基线过滤：对根目录可执行程序做离线 Authenticode 验证。若签名有效且签署者显示名规范化后为 `microsoft corporation`、`microsoft windows` 或 `microsoft windows publisher`（忽略大小写、连续空白和末尾句点），视为 Windows 自身基线程序，**不生成 `path.windows_dir`**。例如 `C:\Windows\explorer.exe`（签署者 `Microsoft Windows`）不再被计入或出现在筛选结果中，但它的原始启动项和 `pe.signature` 事实仍保留在完整清单。
+- 非 Microsoft 有效签名、未签名、签名无效、签名未知或无法取得签署者身份的直接根目录可执行程序仍会列出，供人工核对。该过滤只影响 `path.windows_dir` 清单事实，不会把同名或其他 Microsoft 签名文件从其所在启动项的线索中整体移除。
 - 不包含 `System32`、`SysWOW64`、`WinSxS`、`Windows\Temp` 等任何子目录中的文件；也不包含脚本、DLL/模块、命令、目录或缺失目标。只有 Windows 根目录（通常是 `C:\Windows`，以环境变量 `SystemRoot`/`WINDIR` 为准）的直接子文件才算。
 - 该事实是清单/筛选信息，本身不产生风险线索。它与 DLL 检查中的“Windows 目录树抑制”不同：后者仍覆盖整个目录树内的目标，用来压低系统 DLL 噪声，不会因为本清单只列根目录而放宽。
 

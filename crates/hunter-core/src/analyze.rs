@@ -252,16 +252,6 @@ fn analyze_entry(
                         .as_deref()
                         .is_some_and(|canonical| is_direct_child_of(canonical, root))
             });
-        if windows_root_executable {
-            add_fact(
-                report,
-                entry,
-                "path.windows_dir",
-                format!("{expanded} 是直接位于 Windows 根目录的可执行程序（不含子目录）"),
-                &evidence,
-                path_data.clone(),
-            );
-        }
         if observation.parent_writable == Some(true) && observation.exists {
             add_fact(
                 report,
@@ -281,7 +271,11 @@ fn analyze_entry(
             && matches!(target.role, TargetRole::Executable | TargetRole::Module)
         {
             match probe.inspect_pe(path, watch) {
-                PeInspection::NotPe => {}
+                PeInspection::NotPe => {
+                    if windows_root_executable {
+                        add_windows_root_fact(report, entry, &expanded, &evidence, &path_data);
+                    }
+                }
                 PeInspection::Error(message) => {
                     add_fact(
                         report,
@@ -291,6 +285,9 @@ fn analyze_entry(
                         &evidence,
                         path_data.clone(),
                     );
+                    if windows_root_executable {
+                        add_windows_root_fact(report, entry, &expanded, &evidence, &path_data);
+                    }
                 }
                 PeInspection::Parsed(pe) => {
                     let signature = probe.signature_inspection(path);
@@ -308,6 +305,9 @@ fn analyze_entry(
                             "signer_cert_sha256": signature.signer_cert_sha256,
                         }),
                     );
+                    if windows_root_executable && !is_microsoft_windows_binary(&signature) {
+                        add_windows_root_fact(report, entry, &expanded, &evidence, &path_data);
+                    }
                     if target.role == TargetRole::Executable {
                         let names = pe.imports.all_unique();
                         if !names.is_empty() {
@@ -401,6 +401,35 @@ fn same_valid_signer(target: &SignatureInspection, candidate: &DllCandidate) -> 
         (Some(left), Some(right)) if normalized_signer_name(left) == normalized_signer_name(right)
     );
     same_certificate || same_publisher
+}
+
+fn is_microsoft_windows_binary(signature: &SignatureInspection) -> bool {
+    signature.state == SignatureState::Valid
+        && signature.signer.as_deref().is_some_and(|name| {
+            matches!(
+                normalized_signer_name(name).as_str(),
+                "microsoft corporation" | "microsoft windows" | "microsoft windows publisher"
+            )
+        })
+}
+
+fn add_windows_root_fact(
+    report: &mut ScanReport,
+    entry: &StartupEntry,
+    expanded: &str,
+    evidence: &str,
+    path_data: &serde_json::Value,
+) {
+    add_fact(
+        report,
+        entry,
+        "path.windows_dir",
+        format!(
+            "{expanded} 是直接位于 Windows 根目录的非 Microsoft 系统签名可执行程序（不含子目录）"
+        ),
+        evidence,
+        path_data.clone(),
+    );
 }
 
 fn normalized_signer_name(name: &str) -> String {
