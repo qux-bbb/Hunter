@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::model::{Fact, Finding, ScanReport, Severity, StartupEntry};
 
-pub const RULESET_VERSION: &str = "2026.12.5";
+pub const RULESET_VERSION: &str = "2026.12.6";
 pub const RULE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize)]

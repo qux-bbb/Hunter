@@ -200,7 +200,7 @@ fn build_fake_report() -> hunter_core::ScanReport {
     let signed = r"C:\Apps\signed-app.exe";
     let denied = r"C:\Locked\entry.exe";
     let missing_path = r"C:\Missing\gone.exe";
-    let system_path = r"C:\Windows\System32\system.exe";
+    let system_path = r"C:\Windows\runtime-host.exe";
 
     let mut temp_obs = path_observation(temp);
     temp_obs.hidden_reasons = vec!["隐藏属性：hidden-tool.exe".into()];
@@ -440,6 +440,97 @@ fn six_anomaly_categories_produce_traceable_leads_without_flagging_missing_or_bu
             assert!(report.facts.iter().any(|fact| &fact.id == fact_id));
         }
     }
+}
+
+#[test]
+fn windows_directory_listing_only_has_existing_executables_directly_in_the_root() {
+    let root_exe = r"C:\Windows\direct-tool.exe";
+    let subdir_exe = r"C:\Windows\System32\subdir-tool.exe";
+    let root_script = r"C:\Windows\direct-tool.ps1";
+    let root_module = r"C:\Windows\direct-tool.dll";
+    let root_directory = r"C:\Windows\Folder.exe";
+    let root_missing = r"C:\Windows\missing-tool.exe";
+    let root_link = r"C:\Windows\linked-tool.exe";
+
+    let observations = HashMap::from([
+        (root_exe.into(), path_observation(root_exe)),
+        (subdir_exe.into(), path_observation(subdir_exe)),
+        (root_script.into(), path_observation(root_script)),
+        (root_module.into(), path_observation(root_module)),
+        (
+            root_link.into(),
+            PathObservation {
+                canonical: Some(PathBuf::from(r"C:\Temp\linked-tool.exe")),
+                ..path_observation(root_link)
+            },
+        ),
+        (
+            root_directory.into(),
+            PathObservation {
+                is_dir: true,
+                ..path_observation(root_directory)
+            },
+        ),
+        (root_missing.into(), missing(Path::new(root_missing))),
+    ]);
+    let probe = FakeProbe {
+        observations,
+        pe: HashMap::new(),
+    };
+    let env = EnvironmentInfo {
+        temp_dirs: vec![],
+        windows_dir: Some(PathBuf::from(r"C:\Windows")),
+        env: vec![],
+        hidden_exclusions: vec![],
+    };
+    let cases = [
+        ("RootExe", root_exe, TargetRole::Executable),
+        ("SubdirExe", subdir_exe, TargetRole::Executable),
+        ("RootScript", root_script, TargetRole::Script),
+        ("RootModule", root_module, TargetRole::Module),
+        ("RootDirectory", root_directory, TargetRole::Executable),
+        ("RootMissing", root_missing, TargetRole::Executable),
+        ("RootLink", root_link, TargetRole::Executable),
+    ];
+    let entries: Vec<_> = cases
+        .iter()
+        .map(|(name, path, role)| {
+            CollectedEntry::new(entry(
+                SourceKind::RegistryRun,
+                name,
+                path,
+                vec![target(path, *role)],
+            ))
+        })
+        .collect();
+    let report = scan_with(
+        Collection {
+            entries,
+            coverage: vec![],
+        },
+        &env,
+        &probe,
+        &[],
+        "fixture",
+        1_700_000_000,
+    );
+    let flagged: Vec<_> = report
+        .entries
+        .iter()
+        .filter(|entry| report.entry_flag(&entry.id, "path.windows_dir"))
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(flagged, ["RootExe", "RootLink"]);
+    assert_eq!(report.summary.windows_dir_entries, 2);
+    let subdir = report
+        .entries
+        .iter()
+        .find(|entry| entry.name == "SubdirExe")
+        .expect("subdirectory executable entry");
+    assert!(
+        !report.entry_flag(&subdir.id, "path.windows_dir"),
+        "System32 and deeper descendants must not be treated as the Windows root directory"
+    );
 }
 
 #[test]

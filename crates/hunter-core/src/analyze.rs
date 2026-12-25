@@ -12,7 +12,7 @@ use crate::probe::{
     SystemProbe, hidden_exclusion_reason, normalize_watch_names,
 };
 use crate::rules;
-use crate::util::{expand_percent_env, now_unix};
+use crate::util::{expand_percent_env, is_direct_child_of, normalized_for_compare, now_unix};
 use crate::watchlist::{is_builtin_watch, merged_watch_names};
 
 /// Build a report from already collected items. This entry point is public so
@@ -227,12 +227,37 @@ fn analyze_entry(
                 }),
             );
         }
-        if observation.in_windows_dir {
+        let target_key = normalized_for_compare(path);
+        let listed_as_executable = entry.launch.targets.iter().any(|original| {
+            original.role == TargetRole::Executable
+                && normalized_for_compare(Path::new(&expand_percent_env(&original.path, &env.env)))
+                    == target_key
+        });
+        let listed_only_as_non_executable = !listed_as_executable
+            && entry.launch.targets.iter().any(|original| {
+                original.role != TargetRole::Executable
+                    && normalized_for_compare(Path::new(&expand_percent_env(
+                        &original.path,
+                        &env.env,
+                    ))) == target_key
+            });
+        let windows_root_executable = target.role == TargetRole::Executable
+            && !listed_only_as_non_executable
+            && observation.exists
+            && !observation.is_dir
+            && env.windows_dir.as_deref().is_some_and(|root| {
+                is_direct_child_of(path, root)
+                    || observation
+                        .canonical
+                        .as_deref()
+                        .is_some_and(|canonical| is_direct_child_of(canonical, root))
+            });
+        if windows_root_executable {
             add_fact(
                 report,
                 entry,
                 "path.windows_dir",
-                format!("{expanded} 位于 Windows 目录"),
+                format!("{expanded} 是直接位于 Windows 根目录的可执行程序（不含子目录）"),
                 &evidence,
                 path_data.clone(),
             );

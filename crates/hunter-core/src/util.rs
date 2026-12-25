@@ -164,6 +164,21 @@ pub fn contains_path(candidate: &Path, root: &Path) -> bool {
     candidate.starts_with(&prefix)
 }
 
+/// True only when `candidate` is an immediate child of `root`.
+///
+/// Unlike [`contains_path`], this deliberately does not match deeper paths:
+/// `C:\Windows\System32\app.exe` is not directly inside `C:\Windows`.
+pub fn is_direct_child_of(candidate: &Path, root: &Path) -> bool {
+    let candidate = normalized_for_compare(candidate);
+    let root = normalized_for_compare(root);
+    if root.is_empty() {
+        return false;
+    }
+    Path::new(&candidate)
+        .parent()
+        .is_some_and(|parent| normalized_for_compare(parent) == root)
+}
+
 /// Strip common command-line quoting from a path token.
 pub fn unquote(token: &str) -> &str {
     let token = token.trim();
@@ -200,6 +215,43 @@ mod tests {
             expand_percent_env(r"%UNKNOWN%\x.exe", &env),
             r"%UNKNOWN%\x.exe"
         );
+    }
+
+    #[test]
+    fn direct_child_check_does_not_include_descendants_or_name_prefixes() {
+        assert!(is_direct_child_of(
+            Path::new("/Windows/app.exe"),
+            Path::new("/Windows")
+        ));
+        assert!(!is_direct_child_of(
+            Path::new("/Windows/System32/app.exe"),
+            Path::new("/Windows")
+        ));
+        assert!(!is_direct_child_of(
+            Path::new("/Windows2/app.exe"),
+            Path::new("/Windows")
+        ));
+        assert!(!is_direct_child_of(
+            Path::new("/Windows"),
+            Path::new("/Windows")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_child_check_handles_windows_separators_case_and_trailing_slash() {
+        assert!(is_direct_child_of(
+            Path::new(r"C:\WINDOWS\App.EXE"),
+            Path::new(r"c:\windows")
+        ));
+        assert!(!is_direct_child_of(
+            Path::new(r"C:\Windows\System32\app.exe"),
+            Path::new(r"C:\Windows")
+        ));
+        assert!(is_direct_child_of(
+            Path::new(r"C:\Windows\app.exe"),
+            Path::new(r"C:\Windows\")
+        ));
     }
 
     #[test]

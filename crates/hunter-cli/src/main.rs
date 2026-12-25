@@ -90,7 +90,7 @@ struct ScanArgs {
     /// 该文件或目录下的隐藏目标文件不作为隐藏线索（可重复）
     #[arg(long = "exclude-hidden", value_name = "PATH")]
     exclude_hidden: Vec<PathBuf>,
-    /// 只显示某一类别的线索（隐藏、临时目录等）；windows_dir 显示 Windows 目录清单
+    /// 只显示某一类别的线索（隐藏、临时目录等）；windows_dir 显示 Windows 根目录可执行程序清单
     #[arg(long, value_name = "CATEGORY")]
     filter: Option<String>,
 }
@@ -342,7 +342,7 @@ fn render_table(report: &ScanReport, filter: Option<&str>) -> String {
     );
     let _ = writeln!(
         out,
-        "启动项 {} | 事实 {} | 线索 {} | 覆盖缺口 {} | Windows 目录启动项 {}",
+        "启动项 {} | 事实 {} | 线索 {} | 覆盖缺口 {} | Windows 根目录程序 {}",
         report.summary.entries,
         report.summary.facts,
         report.summary.findings,
@@ -359,7 +359,7 @@ fn render_table(report: &ScanReport, filter: Option<&str>) -> String {
         .filter(|finding| filter.is_none_or(|category| finding.category == category))
         .collect();
     if filter == Some("windows_dir") {
-        let _ = writeln!(out, "== Windows 目录中的启动项 ==\n");
+        let _ = writeln!(out, "== Windows 根目录中的可执行程序（不含子目录） ==\n");
     } else if !findings.is_empty() {
         let _ = writeln!(out, "== 排查线索 ==\n");
         for finding in &findings {
@@ -477,7 +477,7 @@ fn entry_flags(report: &ScanReport, entry_id: &str) -> String {
         ("path.denied", "拒绝访问"),
         ("dll.sibling", "同目录 DLL"),
         ("task.hidden", "隐藏任务"),
-        ("path.windows_dir", "Windows 目录"),
+        ("path.windows_dir", "Windows 根目录程序"),
     ];
     kinds
         .iter()

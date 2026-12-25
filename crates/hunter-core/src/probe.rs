@@ -18,6 +18,9 @@ pub struct PathObservation {
     pub denied_reason: Option<String>,
     pub error: Option<String>,
     pub temp_root: Option<PathBuf>,
+    /// The target resolves anywhere inside the Windows directory tree. DLL
+    /// noise suppression uses this wider check; the `path.windows_dir`
+    /// listing is stricter and only marks direct root executables.
     pub in_windows_dir: bool,
     pub dir_writable: Option<bool>,
     pub parent_writable: Option<bool>,

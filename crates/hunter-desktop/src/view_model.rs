@@ -39,7 +39,7 @@ impl CategoryFilter {
             Self::AccessDenied => "拒绝访问",
             Self::Dll => "同目录 DLL",
             Self::Tasks => "计划任务",
-            Self::WindowsDir => "Windows 目录",
+            Self::WindowsDir => "Windows 根目录程序",
         }
     }
 
@@ -220,7 +220,7 @@ pub fn entry_flags(report: &ScanReport, entry_id: &str) -> Vec<&'static str> {
         ("path.denied", "拒绝访问"),
         ("dll.sibling", "同目录 DLL"),
         ("task.hidden", "隐藏任务"),
-        ("path.windows_dir", "Windows 目录"),
+        ("path.windows_dir", "Windows 根目录程序"),
     ];
     kinds
         .iter()
@@ -398,7 +398,7 @@ pub fn report_markdown(report: &ScanReport) -> String {
     );
     let _ = writeln!(
         out,
-        "- 启动项 {}；事实 {}；线索 {}；覆盖缺口 {}；Windows 目录启动项 {}",
+        "- 启动项 {}；事实 {}；线索 {}；覆盖缺口 {}；Windows 根目录程序 {}",
         report.summary.entries,
         report.summary.facts,
         report.summary.findings,
