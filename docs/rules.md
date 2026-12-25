@@ -1,6 +1,6 @@
 # 规则与事实
 
-规则集版本：`2026.12.4`，规则实现版本：`1`。优先级 `high / medium / low / info` 表示人工核对顺序，不是恶意概率。
+规则集版本：`2026.12.5`，规则实现版本：`1`。优先级 `high / medium / low / info` 表示人工核对顺序，不是恶意概率。
 
 | 规则 | 默认优先级 | 触发事实 | 关键限制 |
 |---|---|---|---|
@@ -8,8 +8,8 @@
 | `HUNTER-ACCESS-001` | 中 | `path.denied` | 只确认当前权限读不到；不推断文件是否存在或是否恶意。 |
 | `HUNTER-TEMP-001` | 中 | `path.temp` | 按原始路径与规范化后的最终路径判断，避免只做字符串匹配。 |
 | `HUNTER-TEMP-002` | 高 | `path.temp` + `path.hidden` | 隐藏目标文件位于临时目录；目录隐藏不会产生 `path.hidden`，因此不会仅因祖先目录隐藏触发。正常安装器/便携工具仍可能命中。 |
-| `HUNTER-DLL-001` | 中/高/低 | `dll.sibling(imported=true)` 且非内置名单命中 | 签名启动程序旁出现无效/未签名同名 DLL 时为高；全部有效时降为低。只说明“遮蔽候选”，不说明实际加载。Windows 系统目录中的普通导入不报告，除非名称在用户显式关注名单中。 |
-| `HUNTER-DLL-002` | 中/高/低 | `dll.sibling(watched=true)`，内置名不要求 `imported` | 内置 15 项公开银狐/游蛇白加黑 DLL 名称，或 `--watch-dll` 追加名称。仅名称和同目录 PE 候选，不代表已加载或恶意；内置名全部签名为有效时降为低，启动 EXE 签名有效且内置同名 DLL 未签名/无效时为高。 |
+| `HUNTER-DLL-001` | 中/高/低 | `dll.sibling(imported=true)` 且非内置名单命中 | 签名启动程序旁出现无效/未签名同名 DLL 时为高；全部有效时降为低。只说明“遮蔽候选”，不说明实际加载。与启动目标同为有效签名且签名者一致的 DLL 不列入。Windows 系统目录中的普通导入不报告，除非名称在用户显式关注名单中。 |
+| `HUNTER-DLL-002` | 中/高/低 | `dll.sibling(watched=true)`，内置名不要求 `imported` | 内置 15 项公开银狐/游蛇白加黑 DLL 名称，或 `--watch-dll` 追加名称。仅名称和同目录 PE 候选，不代表已加载或恶意；与启动目标同为有效签名且签名者一致的 DLL 不列入；剩余内置名全部签名为有效时降为低，启动 EXE 签名有效且内置同名 DLL 未签名/无效时为高。 |
 | `HUNTER-TASK-001` | 中/高 | 任务事实 + 路径事实的组合 | 见下文。Microsoft Windows 内置任务的隐藏+高权限按基线处理。 |
 | `HUNTER-TASK-002` | 低 | `task.hidden` 且没有更强组合 | 不用于 `\Microsoft\Windows\...` 内置任务。 |
 
@@ -35,9 +35,10 @@
    - **关注名单**：内置名单来自公开银狐/游蛇报告的侧加载 DLL 名称（见 [内置名单](dll-watchlist.md)）；`--watch-dll` 追加用户名称。只要同目录实际存在同名 PE 即命中 `HUNTER-DLL-002`，不要求出现在导入表；被导入且也命中内置名单时只保留 `HUNTER-DLL-002`，不重复报 `HUNTER-DLL-001`。
 5. 内置与自定义关注名称均必须是纯文件名，大小写不敏感并去重；路径分隔符、通配符、NUL 和过长输入被忽略。`hunter-cli watchlist` 可查看完整名单。
 6. Windows 目录抑制：如果启动目标自身位于 Windows 目录，只保留用户显式 `--watch-dll` 名称对应的候选；内置名单不覆盖该抑制，避免系统目录正常 DLL 噪声。
-7. 签名检查是离线 Authenticode 文件验证：`valid`、`unsigned`、`invalid`、`unknown`。`invalid` 可能包括证书过期、显式不信任或离线无法验证等情况，不要把它等同于“文件被篡改”。
-8. `HUNTER-DLL-002` 优先级：启动 EXE 签名有效且命中内置名单的 DLL 为 `unsigned`/`invalid` 时高；仅内置名单命中且这些 DLL 全部 `valid` 时低；其余（含 `unknown` 或任一名称为用户追加）为中。`HUNTER-DLL-001` 仍按 EXE 与导入同名 DLL 的签名分级。
-9. `path.parent_writable` 在 Unix 上按当前有效用户/组与目录权限推导；Windows 上没有不写入目录就能可靠实现的通用推导，因此不生成该事实。规则不依赖它做硬性升级。
+7. 签名检查是离线 Authenticode 文件验证：`valid`、`unsigned`、`invalid`、`unknown`。`invalid` 可能包括证书过期、显式不信任或离线无法验证等情况，不要把它等同于“文件被篡改”。签名有效时同时提取主要签署者显示名（`signer`）和叶子签名证书的 SHA-256 指纹（`signer_cert_sha256`），写入 `pe.signature` 和 `dll.sibling` 事实的 `data`。
+8. 同签名省略：对当前启动目标与每个候选 DLL，只有双方都 `valid` 时才比较签署者身份。叶子证书 SHA-256 相同，或签署者显示名规范化后相同（忽略大小写、连续空白和名称末尾句点），即视为签名一致，直接跳过该候选：不生成 `dll.sibling` 事实、不进入 `HUNTER-DLL-001/002`、也不计入 Dll 筛选。任一方不是 `valid`，或无法取得比较所需的身份信息时，不会省略。相同显示名的续期证书也会省略；仅有相同显示名但证书不同时仍要求两份签名都验证有效。
+9. `HUNTER-DLL-002` 优先级：启动 EXE 签名有效且命中内置名单的 DLL 为 `unsigned`/`invalid` 时高；仅内置名单命中且这些 DLL 全部 `valid` 时低；其余（含 `unknown` 或任一名称为用户追加）为中。已被同签名过滤的候选不参与分级。`HUNTER-DLL-001` 仍按 EXE 与导入同名 DLL 的签名分级。
+10. `path.parent_writable` 在 Unix 上按当前有效用户/组与目录权限推导；Windows 上没有不写入目录就能可靠实现的通用推导，因此不生成该事实。规则不依赖它做硬性升级。
 
 名称命中不等于侧载确实发生。合法软件可以携带同名且签名的 `libcef.dll`、`libcurl.dll`、`assimp-vc142-mt.dll` 等；攻击者也可以使用不在名单中的随机名称。需要核对 DLL 的签名者、哈希、安装来源和实际加载链。
 

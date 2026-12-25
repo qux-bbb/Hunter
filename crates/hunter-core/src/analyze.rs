@@ -8,8 +8,8 @@ use crate::model::{
     Collection, EntryFact, Fact, ScanOptions, ScanReport, StartupEntry, TargetRole,
 };
 use crate::probe::{
-    EnvironmentInfo, PeInspection, Probe, SystemProbe, hidden_exclusion_reason,
-    normalize_watch_names,
+    DllCandidate, EnvironmentInfo, PeInspection, Probe, SignatureInspection, SignatureState,
+    SystemProbe, hidden_exclusion_reason, normalize_watch_names,
 };
 use crate::rules;
 use crate::util::{expand_percent_env, now_unix};
@@ -268,17 +268,19 @@ fn analyze_entry(
                     );
                 }
                 PeInspection::Parsed(pe) => {
-                    let signature = probe.signature(path);
+                    let signature = probe.signature_inspection(path);
                     add_fact(
                         report,
                         entry,
                         "pe.signature",
-                        format!("{expanded}：{}", signature.label()),
+                        format!("{expanded}：{}", signature.state.label()),
                         &evidence,
                         json!({
                             "path": expanded,
                             "role": target.role,
-                            "signature": signature,
+                            "signature": signature.state,
+                            "signer": signature.signer,
+                            "signer_cert_sha256": signature.signer_cert_sha256,
                         }),
                     );
                     if target.role == TargetRole::Executable {
@@ -315,6 +317,13 @@ fn analyze_entry(
                         if observation.in_windows_dir && !user_watched {
                             continue;
                         }
+                        // A valid DLL with the same signer identity as its
+                        // startup target is part of that software's own signed
+                        // payload. Do not list it as a same-directory candidate.
+                        // Missing signer identity never suppresses a candidate.
+                        if same_valid_signer(&signature, &candidate) {
+                            continue;
+                        }
                         let flags = match (candidate.imported, candidate.watched) {
                             (true, true) if builtin_watched => "导入同名且命中内置关注名单",
                             (true, true) => "导入同名且命中自定义关注名单",
@@ -339,6 +348,8 @@ fn analyze_entry(
                                 "name": candidate.name,
                                 "path": candidate.path,
                                 "signature": candidate.signature,
+                                "signer": candidate.signer,
+                                "signer_cert_sha256": candidate.signer_cert_sha256,
                                 "imported": candidate.imported,
                                 "watched": candidate.watched,
                                 "builtin_watch": builtin_watched,
@@ -350,6 +361,29 @@ fn analyze_entry(
             }
         }
     }
+}
+
+fn same_valid_signer(target: &SignatureInspection, candidate: &DllCandidate) -> bool {
+    if target.state != SignatureState::Valid || candidate.signature != SignatureState::Valid {
+        return false;
+    }
+    let same_certificate = matches!(
+        (&target.signer_cert_sha256, &candidate.signer_cert_sha256),
+        (Some(left), Some(right)) if left.eq_ignore_ascii_case(right)
+    );
+    let same_publisher = matches!(
+        (&target.signer, &candidate.signer),
+        (Some(left), Some(right)) if normalized_signer_name(left) == normalized_signer_name(right)
+    );
+    same_certificate || same_publisher
+}
+
+fn normalized_signer_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches('.')
+        .to_lowercase()
 }
 
 /// Run a read-only scan of the current machine.

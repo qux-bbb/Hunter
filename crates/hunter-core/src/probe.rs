@@ -43,11 +43,25 @@ impl SignatureState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureInspection {
+    pub state: SignatureState,
+    /// Publisher display name from the signer certificate, when available.
+    pub signer: Option<String>,
+    /// SHA-256 of the leaf signing certificate, used to decide whether two
+    /// valid signatures belong to the same signer.
+    pub signer_cert_sha256: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DllCandidate {
     pub name: String,
     pub path: String,
     pub signature: SignatureState,
+    #[serde(default)]
+    pub signer: Option<String>,
+    #[serde(default)]
+    pub signer_cert_sha256: Option<String>,
     pub imported: bool,
     pub watched: bool,
 }
@@ -211,6 +225,13 @@ pub trait Probe: Send + Sync {
     fn observe_path(&self, path: &Path, env: &EnvironmentInfo) -> PathObservation;
     fn inspect_pe(&self, path: &Path, watch: &[String]) -> PeInspection;
     fn signature(&self, path: &Path) -> SignatureState;
+    fn signature_inspection(&self, path: &Path) -> SignatureInspection {
+        SignatureInspection {
+            state: self.signature(path),
+            signer: None,
+            signer_cert_sha256: None,
+        }
+    }
 }
 
 pub fn normalize_watch_names(raw: &[String]) -> Vec<String> {
@@ -415,10 +436,13 @@ impl Probe for SystemProbe {
             if !is_dll {
                 continue;
             }
+            let signature = self.signature_inspection(&file);
             candidates.push(DllCandidate {
                 name,
                 path: file.to_string_lossy().to_string(),
-                signature: self.signature(&file),
+                signature: signature.state,
+                signer: signature.signer,
+                signer_cert_sha256: signature.signer_cert_sha256,
                 imported: is_imported,
                 watched: is_watched,
             });
@@ -430,20 +454,28 @@ impl Probe for SystemProbe {
     }
 
     fn signature(&self, path: &Path) -> SignatureState {
-        signature_of(path)
+        signature_inspection_of(path).state
+    }
+
+    fn signature_inspection(&self, path: &Path) -> SignatureInspection {
+        signature_inspection_of(path)
     }
 }
 
 #[cfg(not(windows))]
-fn signature_of(_path: &Path) -> SignatureState {
+fn signature_inspection_of(_path: &Path) -> SignatureInspection {
     // Authenticode is a Windows trust format. Unix startup entries are not
     // assigned a validity verdict on this platform.
-    SignatureState::Unknown
+    SignatureInspection {
+        state: SignatureState::Unknown,
+        signer: None,
+        signer_cert_sha256: None,
+    }
 }
 
 #[cfg(windows)]
-fn signature_of(path: &Path) -> SignatureState {
-    crate::winverify::verify_offline(path)
+fn signature_inspection_of(path: &Path) -> SignatureInspection {
+    crate::winverify::verify_offline_with_signer(path)
 }
 
 #[cfg(unix)]

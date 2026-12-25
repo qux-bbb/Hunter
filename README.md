@@ -68,7 +68,7 @@ hunter-cli ask --report REPORT.json --question "..." \
 
 `--exclude-hidden PATH` 可重复指定文件或目录；命中该范围的隐藏目标文件仍会写入 `path.hidden_excluded` 信息事实，但不再产生 `HUNTER-HIDDEN-001`。内置排除范围限于 Microsoft Store 的 `WindowsApps`、Windows 组件存储 `WinSxS`、驱动存储 `DriverStore\FileRepository`，以及 `.profile`、`.bash_profile`、`.xinitrc` 等登录环境点文件；不会整目录排除 `Windows\System32`、`AppData` 或临时目录。
 
-DLL 检查默认合并内置关注名单（当前 15 项，来源见 [docs/dll-watchlist.md](docs/dll-watchlist.md)），`--watch-dll NAME` 只做追加。`hunter-cli watchlist` 可列出名称、类别、用法摘要和来源。内置名与 `--watch-dll` 自定义名命中都产生 `HUNTER-DLL-002`；内置名命中且同名 DLL 签名有效时为低优先级候选（`libcef.dll`、`libcurl.dll` 等合法依赖可能命中），未签名或签名无效时根据启动 EXE 签名评为中或高。Windows 系统目录默认不做内置名单告警，只有用户显式把该名称加到 `--watch-dll` 才检查。
+DLL 检查默认合并内置关注名单（当前 15 项，来源见 [docs/dll-watchlist.md](docs/dll-watchlist.md)），`--watch-dll NAME` 只做追加。`hunter-cli watchlist` 可列出名称、类别、用法摘要和来源。内置名与 `--watch-dll` 自定义名命中都产生 `HUNTER-DLL-002`；**候选 DLL 与当前启动目标均签名有效，且签署者身份一致时，不列出该候选**（同一叶子证书 SHA-256，或规范化后相同的签署者显示名；忽略大小写、连续空白和末尾句点）。其余内置名命中且签名有效但签名者不同则为低优先级候选（`libcef.dll`、`libcurl.dll` 等合法依赖可能命中），未签名或签名无效时根据启动 EXE 签名评为中或高。Windows 系统目录默认不做内置名单告警，只有用户显式把该名称加到 `--watch-dll` 才检查。
 
 退出码：
 

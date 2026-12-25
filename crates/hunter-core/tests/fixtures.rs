@@ -13,7 +13,7 @@ use hunter_core::pe::PeImports;
 use hunter_core::probe::hidden_exclusion_reason;
 use hunter_core::probe::{
     DllCandidate, EnvironmentInfo, PathObservation, PeInspection, PeObservation, Probe,
-    SignatureState, SystemProbe,
+    SignatureInspection, SignatureState, SystemProbe,
 };
 use hunter_core::{Severity, scan_with};
 
@@ -28,6 +28,18 @@ struct WatchProbe {
     must_see_in_watch: &'static str,
     candidate_signature: SignatureState,
     exe_signature: SignatureState,
+    candidate_signer: Option<&'static str>,
+    candidate_cert_sha256: Option<&'static str>,
+    exe_signer: Option<&'static str>,
+    exe_cert_sha256: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WatchSigners {
+    candidate_signer: Option<&'static str>,
+    candidate_cert_sha256: Option<&'static str>,
+    exe_signer: Option<&'static str>,
+    exe_cert_sha256: Option<&'static str>,
 }
 
 impl Probe for WatchProbe {
@@ -54,6 +66,8 @@ impl Probe for WatchProbe {
                 name: self.candidate.into(),
                 path: format!(r"C:\Apps\{}", self.candidate),
                 signature: self.candidate_signature,
+                signer: self.candidate_signer.map(str::to_string),
+                signer_cert_sha256: self.candidate_cert_sha256.map(str::to_string),
                 imported: self.imported,
                 watched: watch.iter().any(|name| name == self.candidate),
             }],
@@ -62,6 +76,22 @@ impl Probe for WatchProbe {
 
     fn signature(&self, _path: &Path) -> SignatureState {
         self.exe_signature
+    }
+
+    fn signature_inspection(&self, path: &Path) -> SignatureInspection {
+        if path.to_string_lossy().ends_with(self.candidate) {
+            SignatureInspection {
+                state: self.candidate_signature,
+                signer: self.candidate_signer.map(str::to_string),
+                signer_cert_sha256: self.candidate_cert_sha256.map(str::to_string),
+            }
+        } else {
+            SignatureInspection {
+                state: self.exe_signature,
+                signer: self.exe_signer.map(str::to_string),
+                signer_cert_sha256: self.exe_cert_sha256.map(str::to_string),
+            }
+        }
     }
 }
 
@@ -200,6 +230,8 @@ fn build_fake_report() -> hunter_core::ScanReport {
                 name: "version.dll".into(),
                 path: r"C:\Apps\version.dll".into(),
                 signature: SignatureState::Invalid,
+                signer: None,
+                signer_cert_sha256: None,
                 imported: true,
                 watched: false,
             }],
@@ -307,6 +339,7 @@ fn scan_watch_probe(
         user_watch,
         SignatureState::Unsigned,
         SignatureState::Unknown,
+        WatchSigners::default(),
     )
 }
 
@@ -317,6 +350,7 @@ fn scan_watch_probe_with(
     user_watch: &[String],
     candidate_signature: SignatureState,
     exe_signature: SignatureState,
+    signers: WatchSigners,
 ) -> hunter_core::ScanReport {
     let target_path = r"C:\Apps\Updater.exe";
     let entry = entry(
@@ -335,6 +369,10 @@ fn scan_watch_probe_with(
         must_see_in_watch,
         candidate_signature,
         exe_signature,
+        candidate_signer: signers.candidate_signer,
+        candidate_cert_sha256: signers.candidate_cert_sha256,
+        exe_signer: signers.exe_signer,
+        exe_cert_sha256: signers.exe_cert_sha256,
     };
     scan_with(
         collection,
@@ -468,6 +506,7 @@ fn builtin_watch_severity_uses_dll_and_startup_exe_signatures() {
         &[],
         SignatureState::Valid,
         SignatureState::Unknown,
+        WatchSigners::default(),
     );
     let low = signed_builtin
         .findings
@@ -483,6 +522,7 @@ fn builtin_watch_severity_uses_dll_and_startup_exe_signatures() {
         &[],
         SignatureState::Unsigned,
         SignatureState::Valid,
+        WatchSigners::default(),
     );
     let high = unsigned_beside_signed
         .findings
@@ -498,6 +538,7 @@ fn builtin_watch_severity_uses_dll_and_startup_exe_signatures() {
         &[],
         SignatureState::Unknown,
         SignatureState::Valid,
+        WatchSigners::default(),
     );
     assert_eq!(
         unknown
@@ -507,6 +548,121 @@ fn builtin_watch_severity_uses_dll_and_startup_exe_signatures() {
             .expect("unknown signature stays a medium lead")
             .severity,
         Severity::Medium
+    );
+}
+
+#[test]
+fn valid_dll_with_same_signer_identity_is_not_listed_as_a_candidate() {
+    let same_certificate = WatchSigners {
+        candidate_signer: Some("Contoso Ltd."),
+        candidate_cert_sha256: Some("aaaaaaaaaaaaaaaa"),
+        exe_signer: Some("Contoso Ltd."),
+        exe_cert_sha256: Some("aaaaaaaaaaaaaaaa"),
+    };
+    let hidden = scan_watch_probe_with(
+        "libcef.dll",
+        true,
+        "libcef.dll",
+        &[],
+        SignatureState::Valid,
+        SignatureState::Valid,
+        same_certificate,
+    );
+    assert!(
+        !hidden.facts.iter().any(|fact| fact.kind == "dll.sibling"),
+        "same valid signer should remove the sibling from the report"
+    );
+    assert!(
+        !hidden
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id.starts_with("HUNTER-DLL-"))
+    );
+
+    let renewed_certificate = WatchSigners {
+        candidate_signer: Some("CONTOSO LTD."),
+        candidate_cert_sha256: Some("bbbbbbbbbbbbbbbb"),
+        ..same_certificate
+    };
+    let renewed = scan_watch_probe_with(
+        "libcef.dll",
+        false,
+        "libcef.dll",
+        &[],
+        SignatureState::Valid,
+        SignatureState::Valid,
+        renewed_certificate,
+    );
+    assert!(
+        !renewed.facts.iter().any(|fact| fact.kind == "dll.sibling"),
+        "same publisher with a renewed certificate should also be removed"
+    );
+
+    let different_signer = WatchSigners {
+        candidate_signer: Some("Fabrikam Ltd."),
+        candidate_cert_sha256: Some("bbbbbbbbbbbbbbbb"),
+        ..same_certificate
+    };
+    let different = scan_watch_probe_with(
+        "libcef.dll",
+        false,
+        "libcef.dll",
+        &[],
+        SignatureState::Valid,
+        SignatureState::Valid,
+        different_signer,
+    );
+    let sibling = different
+        .facts
+        .iter()
+        .find(|fact| fact.kind == "dll.sibling")
+        .expect("a different valid publisher remains visible");
+    assert_eq!(sibling.data["signer"], "Fabrikam Ltd.");
+    assert_eq!(sibling.data["signer_cert_sha256"], "bbbbbbbbbbbbbbbb");
+    assert!(
+        different
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "HUNTER-DLL-002")
+    );
+
+    let missing_identity = WatchSigners {
+        candidate_signer: None,
+        candidate_cert_sha256: None,
+        exe_signer: None,
+        exe_cert_sha256: None,
+    };
+    let unknown_identity = scan_watch_probe_with(
+        "libcef.dll",
+        false,
+        "libcef.dll",
+        &[],
+        SignatureState::Valid,
+        SignatureState::Valid,
+        missing_identity,
+    );
+    assert!(
+        unknown_identity
+            .facts
+            .iter()
+            .any(|fact| fact.kind == "dll.sibling"),
+        "missing signer identity must not suppress a candidate"
+    );
+
+    let invalid_candidate = scan_watch_probe_with(
+        "libcef.dll",
+        false,
+        "libcef.dll",
+        &[],
+        SignatureState::Invalid,
+        SignatureState::Valid,
+        same_certificate,
+    );
+    assert!(
+        invalid_candidate
+            .facts
+            .iter()
+            .any(|fact| fact.kind == "dll.sibling")
     );
 }
 

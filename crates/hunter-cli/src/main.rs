@@ -301,7 +301,7 @@ fn print_watchlist(format: RulesFormat) {
                 rules::RULESET_VERSION
             );
             println!(
-                "启动目标同目录出现同名可解析 PE 文件时产生 HUNTER-DLL-002（按签名评为低/中/高优先级）。\n名字命中不等于 DLL 被加载或恶意；合法软件也可能随附同名 DLL。--watch-dll 只追加名称。\n"
+                "启动目标同目录出现同名可解析 PE 文件时产生 HUNTER-DLL-002（按签名评为低/中/高优先级）。\n与启动目标同为有效签名且签名者一致的 DLL 不列出；名字命中不等于 DLL 被加载或恶意。\n合法软件也可能随附同名 DLL。--watch-dll 只追加名称。\n"
             );
             for item in hunter_core::watchlist::BUILTIN_WATCH_DLLS {
                 println!(

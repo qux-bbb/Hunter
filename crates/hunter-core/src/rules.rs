@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::model::{Fact, Finding, ScanReport, Severity, StartupEntry};
 
-pub const RULESET_VERSION: &str = "2026.12.4";
+pub const RULESET_VERSION: &str = "2026.12.5";
 pub const RULE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,14 +51,14 @@ pub const RULES: &[RuleInfo] = &[
         title: "同目录存在与导入同名的 DLL",
         category: "dll_shadow",
         default_severity: Severity::Medium,
-        description: "PE 导入表请求某个 DLL，同目录又存在实际 PE 文件。只表示遮蔽候选，不表示该 DLL 已被加载。",
+        description: "PE 导入表请求某个 DLL，同目录又存在实际 PE 文件。只表示遮蔽候选，不表示该 DLL 已被加载。与启动目标同为有效签名且签名者一致的 DLL 不列入。",
     },
     RuleInfo {
         id: "HUNTER-DLL-002",
         title: "同目录发现白加黑关注名单 DLL",
         category: "dll_watch",
         default_severity: Severity::Medium,
-        description: "启动目标同目录出现内置银狐/游蛇等公开白加黑报告的 DLL 名称，或 --watch-dll 追加的名称。名称命中即告警，不要求出现在导入表；仅表示候选，不代表 DLL 已加载或恶意。",
+        description: "启动目标同目录出现内置银狐/游蛇等公开白加黑报告的 DLL 名称，或 --watch-dll 追加的名称。名称命中即告警，不要求出现在导入表；与启动目标同为有效签名且签名者一致的 DLL 不列入；仅表示候选，不代表 DLL 已加载或恶意。",
     },
     RuleInfo {
         id: "HUNTER-TASK-001",
@@ -244,7 +244,7 @@ fn evaluate_entry(entry: &StartupEntry, facts: &[&Fact], findings: &mut Vec<Find
             entry_ids: vec![entry.id.clone()],
             fact_ids: fact_ids(&imported),
             summary: format!("{} 导入的 DLL 在同目录存在实际文件：{names}。", entry.name),
-            explanation: "这是基于静态导入表和目录内容得到的遮蔽候选。DLL 是否会被加载还取决于 PE 加载顺序、KnownDLLs、API Set、清单以及程序运行环境，本次没有执行启动程序。".into(),
+            explanation: "这是基于静态导入表和目录内容得到的遮蔽候选。与启动目标同为有效签名且签名者一致的 DLL 已被过滤，不在此列表中。DLL 是否会被加载还取决于 PE 加载顺序、KnownDLLs、API Set、清单以及程序运行环境，本次没有执行启动程序。".into(),
             benign_explanations: vec![
                 "应用程序可能有意自带依赖 DLL，并放在 EXE 同目录。".into(),
                 "系统组件或受保护目录的正常 DLL 也可能与导入同名。".into(),
@@ -315,7 +315,7 @@ fn evaluate_entry(entry: &StartupEntry, facts: &[&Fact], findings: &mut Vec<Find
             entry_ids: vec![entry.id.clone()],
             fact_ids: fact_ids(&watched),
             summary: format!("{} 所在目录存在{list_label}中的文件：{names}。", entry.name),
-            explanation: "内置名称来自公开银狐/游蛇等白加黑报告中的同目录侧加载模块或被劫持 DLL，也包含 --watch-dll 追加的名称。规则只确认同目录存在可解析为 PE 的同名文件，不要求它出现在静态导入表中；动态加载、插件和延迟绑定都可能使用这种文件。内置名称命中且签名有效时降为低优先级，非有效签名通常为中，签名启动程序旁出现未签名/无效签名的内置同名 DLL 时为高；自定义关注名仍为中。名称命中只是排查线索，不代表 DLL 已加载或恶意。".into(),
+            explanation: "内置名称来自公开银狐/游蛇等白加黑报告中的同目录侧加载模块或被劫持 DLL，也包含 --watch-dll 追加的名称。规则只确认同目录存在可解析为 PE 的同名文件，不要求它出现在静态导入表中；动态加载、插件和延迟绑定都可能使用这种文件。与启动目标同为有效签名且签名者一致的 DLL 已被过滤，不在此列表中。剩余内置名称命中且签名有效时降为低优先级，非有效签名通常为中，签名启动程序旁出现未签名/无效签名的内置同名 DLL 时为高；自定义关注名仍为中。名称命中只是排查线索，不代表 DLL 已加载或恶意。".into(),
             benign_explanations: vec![
                 "合法软件、安装包或开源组件也会随程序附带 version.dll、libcurl.dll、libcef.dll、assimp 等同名 DLL。".into(),
                 "程序可能通过 LoadLibrary、配置文件或运行时逻辑动态加载该 DLL。".into(),
