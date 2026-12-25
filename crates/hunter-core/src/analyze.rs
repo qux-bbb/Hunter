@@ -9,10 +9,13 @@ use crate::model::{
 };
 use crate::probe::{
     DllCandidate, EnvironmentInfo, PeInspection, Probe, SignatureInspection, SignatureState,
-    SystemProbe, hidden_exclusion_reason, normalize_watch_names,
+    SystemProbe, hidden_exclusion_reason, is_microsoft_publisher_name, normalize_watch_names,
+    normalized_signer_name,
 };
 use crate::rules;
-use crate::util::{expand_percent_env, is_direct_child_of, normalized_for_compare, now_unix};
+use crate::util::{
+    contains_path, expand_percent_env, is_direct_child_of, normalized_for_compare, now_unix,
+};
 use crate::watchlist::{is_builtin_watch, merged_watch_names};
 
 /// Build a report from already collected items. This entry point is public so
@@ -291,6 +294,7 @@ fn analyze_entry(
                 }
                 PeInspection::Parsed(pe) => {
                     let signature = probe.signature_inspection(path);
+                    let microsoft_install_location = is_microsoft_install_location(path, env);
                     add_fact(
                         report,
                         entry,
@@ -303,6 +307,7 @@ fn analyze_entry(
                             "signature": signature.state,
                             "signer": signature.signer,
                             "signer_cert_sha256": signature.signer_cert_sha256,
+                            "microsoft_install_location": microsoft_install_location,
                         }),
                     );
                     if windows_root_executable && !is_microsoft_windows_binary(&signature) {
@@ -346,7 +351,9 @@ fn analyze_entry(
                         // startup target is part of that software's own signed
                         // payload. Do not list it as a same-directory candidate.
                         // Missing signer identity never suppresses a candidate.
-                        if same_valid_signer(&signature, &candidate) {
+                        if same_valid_signer(&signature, &candidate)
+                            || is_microsoft_vc_runtime_baseline(&candidate)
+                        {
                             continue;
                         }
                         let flags = match (candidate.imported, candidate.watched) {
@@ -405,11 +412,75 @@ fn same_valid_signer(target: &SignatureInspection, candidate: &DllCandidate) -> 
 
 fn is_microsoft_windows_binary(signature: &SignatureInspection) -> bool {
     signature.state == SignatureState::Valid
-        && signature.signer.as_deref().is_some_and(|name| {
-            matches!(
-                normalized_signer_name(name).as_str(),
-                "microsoft corporation" | "microsoft windows" | "microsoft windows publisher"
-            )
+        && signature
+            .signer
+            .as_deref()
+            .is_some_and(is_microsoft_publisher_name)
+}
+
+fn is_microsoft_install_location(path: &Path, env: &EnvironmentInfo) -> bool {
+    if env
+        .windows_dir
+        .as_deref()
+        .is_some_and(|root| contains_path(path, root))
+    {
+        return true;
+    }
+    let normalized_path = normalized_for_compare(path).to_ascii_lowercase();
+    for key in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+    ] {
+        let Some(root) = env
+            .env
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+        else {
+            continue;
+        };
+        let root = normalized_for_compare(Path::new(root)).to_ascii_lowercase();
+        let root = root.trim_end_matches('/');
+        let prefix = format!("{root}/");
+        if let Some(relative) = normalized_path.strip_prefix(&prefix)
+            && relative
+                .split('/')
+                .any(|component| component.starts_with("microsoft"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_microsoft_vc_runtime_baseline(candidate: &DllCandidate) -> bool {
+    candidate.signature == SignatureState::Valid
+        && candidate
+            .signer
+            .as_deref()
+            .is_some_and(is_microsoft_publisher_name)
+        && is_microsoft_vc_runtime_dll(&candidate.name)
+}
+
+fn is_microsoft_vc_runtime_dll(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if !name.ends_with(".dll") {
+        return false;
+    }
+    if name.starts_with("api-ms-win-crt-") {
+        return true;
+    }
+    if matches!(name.as_str(), "ucrtbase.dll" | "msvcp_win.dll") {
+        return true;
+    }
+    ["vcruntime", "msvcp", "msvcr", "concrt", "vcomp", "vccorlib"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|first| first.is_ascii_digit())
         })
 }
 
@@ -430,14 +501,6 @@ fn add_windows_root_fact(
         evidence,
         path_data.clone(),
     );
-}
-
-fn normalized_signer_name(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end_matches('.')
-        .to_lowercase()
 }
 
 /// Run a read-only scan of the current machine.

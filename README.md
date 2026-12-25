@@ -43,11 +43,11 @@ Linux 桌面端需要可用的 X11/Wayland、图形驱动与常见桌面运行�
 | 隐藏文件 | 只看启动目标文件自身：Windows 文件带隐藏/系统属性，或 Linux 目标名带点前缀，命中时按**高优先级线索**处理。目录隐藏不参与，`AppData`、`ProgramData` 以及 `~/.config`、`~/.local` 等祖先不算。受保护系统包/组件路径、登录环境点文件和 `--exclude-hidden` 路径会排除，只保留为非线索事实。 |
 | 文件夹拒绝访问 | 对发现的启动目标和所在目录做只读探测；区分不存在、拒绝访问和其他错误。读不到的位置同时进入覆盖清单。 |
 | Temp 自启动 | 展开环境变量并跟随符号链接/目录联接点后，目标落在系统或用户临时目录。 |
-| 白加黑 / 同目录 DLL | 读取 PE 导入表和延迟导入表；若同目录存在同名 DLL，报告遮蔽候选和签名状态。自动携带 [15 项内置银狐/游蛇白加黑关注名单](docs/dll-watchlist.md)，同目录出现名单内同名 PE 即告警（不要求出现在导入表），可用 `--watch-dll` 继续追加。仅名称命中不代表恶意或已加载。 |
-| 奇怪的计划任务 | 展示隐藏、高权限、重复触发器、脚本宿主、编码命令和目标路径。只对事实组合给出线索；内置 Microsoft Windows 任务的“隐藏 + 高权限”按基线处理，不单独升级。 |
-| Windows 根目录中的非系统可执行程序 | 只列出实际存在、角色为可执行程序且**直接位于 Windows 根目录**（`%SystemRoot%` 这一层，如 `C:\Windows\app.exe`）的非 Microsoft 系统签名目标。不包含 `System32`、`SysWOW64`、`WinSxS`、`Windows\Temp` 等子目录，也不把脚本、DLL/模块、命令、目录或缺失目标算进去。签名有效且签署者为 `Microsoft Corporation`、`Microsoft Windows` 或 `Microsoft Windows Publisher` 的系统基线（如 `C:\Windows\explorer.exe`）不列出；非 Microsoft 签名、未签名/无效/未知文件仍列出。桌面端和 CLI 均有筛选。 |
+| 白加黑 / 同目录 DLL | 读取 PE 导入表和延迟导入表；若同目录存在同名 DLL，报告遮蔽候选和签名状态。自动携带 [15 项内置银狐/游蛇白加黑关注名单](docs/dll-watchlist.md)，同目录出现名单内同名 PE 即告警（不要求出现在导入表），可用 `--watch-dll` 继续追加。与启动目标同签名者的有效 DLL、有效 Microsoft 签名的 VC++/UCRT 运行库按正常依赖省略；仅名称命中不代表恶意或已加载。 |
+| 奇怪的计划任务 | 展示隐藏、高权限、重复触发器、脚本宿主、编码命令和目标路径。只对事实组合给出线索；内置 Microsoft Windows 任务，以及位于 `\Microsoft\` 命名空间、Microsoft 作者、全部动作目标为有效 Microsoft 签名且位于 Microsoft 安装目录的隐藏更新任务，按基线处理。 |
+| Windows 根目录中的非系统可执行程序 | 只列出实际存在、角色为可执行程序且**直接位于 Windows 根目录**（`%SystemRoot%` 这一层，如 `C:\Windows\app.exe`）的非 Microsoft 系统签名目标。不包含 `System32`、`SysWOW64`、`WinSxS`、`Windows\Temp` 等子目录，也不把脚本、DLL/模块、命令、目录或缺失目标算进去。签名有效且签署者为 `Microsoft Corporation`、`Microsoft Windows`、`Microsoft Windows Publisher` 或 `Microsoft Windows Software Compatibility Publisher` 的系统基线（如 `C:\Windows\explorer.exe`）不列出；非 Microsoft 签名、未签名/无效/未知文件仍列出。桌面端和 CLI 均有筛选。 |
 
-Windows 采集：HKLM/HKCU 的 Run、RunOnce、策略 Run 及 32/64 位视图，启动文件夹（解析 `.lnk` 目标），Winlogon Shell/Userinit/Taskman，自动启动的 Win32 服务及 `ServiceDll`，以及任务计划程序任务。普通用户无法列举 `System32\Tasks` 时，会回退到 `schtasks.exe /Query /XML` 枚举当前权限可见的任务，并保留“仍可能不完整”的说明。
+Windows 采集：HKLM/HKCU 的 Run、RunOnce、策略 Run 及 32/64 位视图；同一位置、值名和展开命令仅在视图间重复时合并为一条，并把 `metadata.registry.view` 记为 `64,32`。另外采集启动文件夹（解析 `.lnk` 目标）、Winlogon Shell/Userinit/Taskman、自动启动的 Win32 服务及 `ServiceDll`，以及任务计划程序任务。普通用户无法列举 `System32\Tasks` 时，会回退到 `schtasks.exe /Query /XML` 枚举当前权限可见的任务，并保留“仍可能不完整”的说明。
 
 Linux 采集：系统与当前用户的 systemd 服务、定时器、socket/path 激活单元（读取 wants/requires 链接和 drop-in），XDG 自启动项，系统/用户 crontab 与 cron.d，rc.local，SysV `S*.d` 启动链接。仅采用只读文件访问，不执行发现的命令。
 
@@ -68,7 +68,7 @@ hunter-cli ask --report REPORT.json --question "..." \
 
 `--exclude-hidden PATH` 可重复指定文件或目录；命中该范围的隐藏目标文件仍会写入 `path.hidden_excluded` 信息事实，但不再产生 `HUNTER-HIDDEN-001`。内置排除范围限于 Microsoft Store 的 `WindowsApps`、Windows 组件存储 `WinSxS`、驱动存储 `DriverStore\FileRepository`，以及 `.profile`、`.bash_profile`、`.xinitrc` 等登录环境点文件；不会整目录排除 `Windows\System32`、`AppData` 或临时目录。
 
-DLL 检查默认合并内置关注名单（当前 15 项，来源见 [docs/dll-watchlist.md](docs/dll-watchlist.md)），`--watch-dll NAME` 只做追加。`hunter-cli watchlist` 可列出名称、类别、用法摘要和来源。内置名与 `--watch-dll` 自定义名命中都产生 `HUNTER-DLL-002`；**候选 DLL 与当前启动目标均签名有效，且签署者身份一致时，不列出该候选**（同一叶子证书 SHA-256，或规范化后相同的签署者显示名；忽略大小写、连续空白和末尾句点）。其余内置名命中且签名有效但签名者不同则为低优先级候选（`libcef.dll`、`libcurl.dll` 等合法依赖可能命中），未签名或签名无效时根据启动 EXE 签名评为中或高。Windows 目录树（含 System32 等子目录）默认不做内置名单告警，只有用户显式把该名称加到 `--watch-dll` 才检查。
+DLL 检查默认合并内置关注名单（当前 15 项，来源见 [docs/dll-watchlist.md](docs/dll-watchlist.md)），`--watch-dll NAME` 只做追加。`hunter-cli watchlist` 可列出名称、类别、用法摘要和来源。内置名与 `--watch-dll` 自定义名命中都产生 `HUNTER-DLL-002`；**候选 DLL 与当前启动目标均签名有效，且签署者身份一致时，不列出该候选**（同一叶子证书 SHA-256，或规范化后相同的签署者显示名；忽略大小写、连续空白和末尾句点）。此外，签名有效且签署者为 Microsoft 的 VC++/UCRT 运行库（`vcruntime*`、`msvcp*`、`msvcr*`、`api-ms-win-crt-*.dll`、`ucrtbase.dll` 等）作为正常依赖不列出，即使与启动 EXE 的签名者不同。其余内置名命中且签名有效但签名者不同则为低优先级候选，未签名或签名无效时根据启动 EXE 签名评为中或高。Windows 目录树（含 System32 等子目录）默认不做内置名单告警，只有用户显式把该名称加到 `--watch-dll` 才检查。
 
 退出码：
 

@@ -56,6 +56,24 @@ pub struct SignatureInspection {
     pub signer_cert_sha256: Option<String>,
 }
 
+pub fn normalized_signer_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches('.')
+        .to_lowercase()
+}
+
+pub fn is_microsoft_publisher_name(name: &str) -> bool {
+    matches!(
+        normalized_signer_name(name).as_str(),
+        "microsoft corporation"
+            | "microsoft windows"
+            | "microsoft windows publisher"
+            | "microsoft windows software compatibility publisher"
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DllCandidate {
     pub name: String,

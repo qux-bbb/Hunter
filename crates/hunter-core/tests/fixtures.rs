@@ -642,6 +642,130 @@ fn microsoft_signed_windows_root_executables_are_system_baseline() {
     }
 }
 
+fn scan_hidden_task(
+    task_name: &str,
+    author: &str,
+    target_path: &str,
+    signature: SignatureInspection,
+) -> hunter_core::ScanReport {
+    let mut startup = entry(
+        SourceKind::ScheduledTask,
+        task_name,
+        target_path,
+        vec![target(target_path, TargetRole::Executable)],
+    );
+    startup.metadata.insert("task.author".into(), author.into());
+    let collected = CollectedEntry::new(startup).with_fact(EntryFact::new(
+        "task.hidden",
+        "任务定义设置 Hidden=true",
+        "fixture",
+    ));
+    scan_with(
+        Collection {
+            entries: vec![collected],
+            coverage: vec![],
+        },
+        &EnvironmentInfo {
+            temp_dirs: vec![],
+            windows_dir: Some(PathBuf::from(r"C:\Windows")),
+            env: vec![
+                ("ProgramFiles".into(), r"C:\Program Files".into()),
+                ("ProgramFiles(x86)".into(), r"C:\Program Files (x86)".into()),
+                ("ProgramData".into(), r"C:\ProgramData".into()),
+            ],
+            hidden_exclusions: vec![],
+        },
+        &RootExecutableProbe { signature },
+        &[],
+        "fixture",
+        1_700_000_000,
+    )
+}
+
+#[test]
+fn hidden_microsoft_update_tasks_with_trusted_signed_targets_are_baseline() {
+    let microsoft_signed = SignatureInspection {
+        state: SignatureState::Valid,
+        signer: Some("Microsoft Corporation".into()),
+        signer_cert_sha256: Some("a".repeat(64)),
+    };
+    let trusted_target =
+        r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\VSIXUpdater.exe";
+    let baseline = scan_hidden_task(
+        r"\Microsoft\VisualStudio\Updates\Demo",
+        "Microsoft Visual Studio",
+        trusted_target,
+        microsoft_signed.clone(),
+    );
+    assert!(
+        !baseline
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id.starts_with("HUNTER-TASK-")),
+        "hidden Microsoft-authored update task must not produce a task lead"
+    );
+    let signature = baseline
+        .facts
+        .iter()
+        .find(|fact| fact.kind == "pe.signature")
+        .expect("signature fact");
+    assert_eq!(signature.data["microsoft_install_location"], true);
+
+    let cases = [
+        (
+            "non-Microsoft author",
+            r"\Microsoft\VisualStudio\Updates\Demo",
+            "Contoso",
+            trusted_target,
+            microsoft_signed.clone(),
+        ),
+        (
+            "non-Microsoft signer",
+            r"\Microsoft\VisualStudio\Updates\Demo",
+            "Microsoft Visual Studio",
+            trusted_target,
+            SignatureInspection {
+                signer: Some("Contoso Ltd.".into()),
+                ..microsoft_signed.clone()
+            },
+        ),
+        (
+            "not a Microsoft install location",
+            r"\Microsoft\VisualStudio\Updates\Demo",
+            "Microsoft Visual Studio",
+            r"C:\Users\q\AppData\Local\Vendor\Updater.exe",
+            microsoft_signed.clone(),
+        ),
+        (
+            "not a Microsoft task namespace",
+            r"\Vendor\MicrosoftUpdater",
+            "Microsoft Visual Studio",
+            trusted_target,
+            microsoft_signed.clone(),
+        ),
+        (
+            "invalid Microsoft signature",
+            r"\Microsoft\VisualStudio\Updates\Demo",
+            "Microsoft Visual Studio",
+            trusted_target,
+            SignatureInspection {
+                state: SignatureState::Invalid,
+                ..microsoft_signed.clone()
+            },
+        ),
+    ];
+    for (label, task_name, author, target_path, signature) in cases {
+        let report = scan_hidden_task(task_name, author, target_path, signature);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "HUNTER-TASK-002"),
+            "baseline must not suppress hidden task when {label} is missing or invalid"
+        );
+    }
+}
+
 #[test]
 fn builtin_silver_fox_watchlist_alerts_on_same_directory_dll_even_when_not_imported() {
     for imported in [false, true] {
@@ -860,6 +984,96 @@ fn valid_dll_with_same_signer_identity_is_not_listed_as_a_candidate() {
     );
     assert!(
         invalid_candidate
+            .facts
+            .iter()
+            .any(|fact| fact.kind == "dll.sibling")
+    );
+}
+
+#[test]
+fn valid_microsoft_signed_vc_runtimes_are_baseline_dependencies() {
+    let microsoft_runtime = WatchSigners {
+        candidate_signer: Some("Microsoft Windows Software Compatibility Publisher"),
+        candidate_cert_sha256: Some("runtime-cert"),
+        exe_signer: Some("Python Software Foundation"),
+        exe_cert_sha256: Some("python-cert"),
+    };
+    for name in [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "ucrtbase.dll",
+        "msvcp140.dll",
+        "msvcr90.dll",
+        "vcruntime140.dll",
+    ] {
+        let report = scan_watch_probe_with(
+            name,
+            true,
+            "version.dll",
+            &[],
+            SignatureState::Valid,
+            SignatureState::Valid,
+            microsoft_runtime,
+        );
+        assert!(
+            !report.facts.iter().any(|fact| fact.kind == "dll.sibling"),
+            "valid Microsoft-signed VC runtime should be treated as baseline: {name}"
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id.starts_with("HUNTER-DLL-"))
+        );
+    }
+
+    let non_runtime = scan_watch_probe_with(
+        "custom.dll",
+        true,
+        "version.dll",
+        &[],
+        SignatureState::Valid,
+        SignatureState::Valid,
+        microsoft_runtime,
+    );
+    assert!(
+        non_runtime
+            .facts
+            .iter()
+            .any(|fact| fact.kind == "dll.sibling"),
+        "non-runtime DLLs must not be suppressed by the VC runtime baseline"
+    );
+
+    let other_signer = WatchSigners {
+        candidate_signer: Some("Contoso Ltd."),
+        ..microsoft_runtime
+    };
+    let wrong_publisher = scan_watch_probe_with(
+        "vcruntime140.dll",
+        true,
+        "version.dll",
+        &[],
+        SignatureState::Valid,
+        SignatureState::Valid,
+        other_signer,
+    );
+    assert!(
+        wrong_publisher
+            .facts
+            .iter()
+            .any(|fact| fact.kind == "dll.sibling")
+    );
+
+    let invalid_runtime = scan_watch_probe_with(
+        "vcruntime140.dll",
+        true,
+        "version.dll",
+        &[],
+        SignatureState::Invalid,
+        SignatureState::Valid,
+        microsoft_runtime,
+    );
+    assert!(
+        invalid_runtime
             .facts
             .iter()
             .any(|fact| fact.kind == "dll.sibling")

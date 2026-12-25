@@ -212,6 +212,7 @@ fn collect_registry_run() -> Collection {
             }
         }
     }
+    collection.entries = merge_identical_registry_view_entries(collection.entries);
     collection.coverage.push(cov(
         "registry-run",
         checked,
@@ -220,6 +221,40 @@ fn collect_registry_run() -> Collection {
         true,
     ));
     collection
+}
+
+fn merge_identical_registry_view_entries(entries: Vec<CollectedEntry>) -> Vec<CollectedEntry> {
+    let mut merged: Vec<CollectedEntry> = Vec::with_capacity(entries.len());
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for collected in entries {
+        let view = collected
+            .entry
+            .metadata
+            .get("registry.view")
+            .cloned()
+            .unwrap_or_default();
+        let key = (
+            collected.entry.origin.clone(),
+            collected.entry.launch.command_line.clone(),
+        );
+        if let Some(&index) = seen.get(&key) {
+            let existing = merged[index]
+                .entry
+                .metadata
+                .entry("registry.view".into())
+                .or_default();
+            if !view.is_empty() && !existing.split(',').any(|part| part == view) {
+                if !existing.is_empty() {
+                    existing.push(',');
+                }
+                existing.push_str(&view);
+            }
+            continue;
+        }
+        seen.insert(key, merged.len());
+        merged.push(collected);
+    }
+    merged
 }
 
 fn registry_string(key: &RegKey, name: &str) -> Option<String> {
@@ -1062,6 +1097,53 @@ mod tests {
         assert_eq!(duration_minutes("PT1H"), Some(60.0));
         assert_eq!(duration_minutes("P1D"), Some(1440.0));
         assert_eq!(duration_minutes("bad"), None);
+    }
+
+    fn registry_entry(view: &str, name: &str, command: &str) -> CollectedEntry {
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            "registry.key".into(),
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run".into(),
+        );
+        metadata.insert("registry.value".into(), name.into());
+        metadata.insert("registry.view".into(), view.into());
+        CollectedEntry::new(StartupEntry {
+            id: String::new(),
+            source: SourceKind::RegistryRun,
+            scope: Scope::User,
+            name: name.into(),
+            description: "Run 注册表值".into(),
+            origin: format!(r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\{name}"),
+            enabled: true,
+            launch: make_launch_from_line(command, None),
+            metadata,
+        })
+    }
+
+    #[test]
+    fn identical_32_and_64_bit_registry_views_are_merged() {
+        let command = r#""C:\Program Files\App\app.exe" --startup"#;
+        let merged = merge_identical_registry_view_entries(vec![
+            registry_entry("64", "App", command),
+            registry_entry("32", "App", command),
+            registry_entry("64", "Other", r"C:\Program Files\Other\other.exe"),
+            registry_entry("32", "App", r#""C:\Program Files\App\app.exe" --different"#),
+        ]);
+        assert_eq!(merged.len(), 3);
+        let app = merged
+            .iter()
+            .find(|entry| entry.entry.name == "App" && entry.entry.launch.command_line == command)
+            .unwrap();
+        assert_eq!(app.entry.metadata["registry.view"], "64,32");
+        assert!(merged.iter().any(|entry| {
+            entry.entry.name == "App"
+                && entry.entry.launch.command_line.ends_with("--different")
+                && entry.entry.metadata["registry.view"] == "32"
+        }));
+        assert!(
+            merged.iter().any(|entry| entry.entry.name == "Other"
+                && entry.entry.metadata["registry.view"] == "64")
+        );
     }
 
     #[test]

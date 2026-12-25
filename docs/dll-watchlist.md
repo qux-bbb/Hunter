@@ -36,6 +36,7 @@
 - **检测位置**：启动目标为实际存在的 PE 文件，且角色为 `executable` 或 `module`；枚举其父目录的直接文件，不递归子目录。启动目标位于 Windows 目录树（含 `System32` 等子目录）时，内置名单不产生线索，避免把系统目录正常 DLL 当异常；用户显式 `--watch-dll` 同一个名称时才绕过这个抑制。这里是 DLL 噪声抑制，与 `windows_dir` 清单只列 Windows 根目录中非 Microsoft 系统签名的可执行程序的范围不同。
 - **不要求导入**：内置名称出现在同目录即可命中 `HUNTER-DLL-002`。如果同名 DLL 又被启动 EXE 的普通/延迟导入表引用，仍只生成 `HUNTER-DLL-002`，不再重复生成通用 `HUNTER-DLL-001`。
 - **同签名省略**：候选 DLL 与当前启动目标都签名有效时，若叶子签名证书 SHA-256 相同，或签署者显示名规范化后相同（忽略大小写、连续空白和末尾句点），认为签名一致，直接不列出：不生成 `dll.sibling` 事实、不产生规则、不出现在同目录 DLL 筛选，也不出现在详情里。这样会同时隐藏合法软件随附的同厂商依赖和同厂商 DLL 使用续期证书的情况。签名者不同、任一方未签名/签名无效/签名未知，或缺少签名者身份时仍保留为候选。`pe.signature` 与 `dll.sibling` 的 `data` 保留 `signer` 和 `signer_cert_sha256` 便于审计。
+- **Microsoft VC++ 运行库基线**：候选 DLL 的签名有效、签署者为 Microsoft 发布者（包括 `Microsoft Corporation` 和 `Microsoft Windows Software Compatibility Publisher`），且文件名属于 VC/UCRT 运行库时，也直接跳过。覆盖 `api-ms-win-crt-*.dll`、`ucrtbase.dll`、`msvcp_win.dll`、带版本号的 `vcruntime*`、`msvcp*`、`msvcr*`、`concrt*`、`vcomp*`、`vccorlib*`。这类依赖与应用的签名者不同是正常的，不再因不同签名而报低优先级候选。其他有效但非 Microsoft 签名的运行库、未签名/无效/未知运行库仍保留。
 - **优先级**：
   - 启动 EXE 签名有效，命中内置名单的 DLL 未签名或签名无效：**高**。
   - 仅命中内置名单，这些 DLL 的签名都有效但签名者与启动目标不同：**低**（仍保留线索，便于发现不同作者或被冒用的签名副本；签名一致者已在上一步省略）。
