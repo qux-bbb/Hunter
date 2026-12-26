@@ -121,6 +121,8 @@ fn opening_without_report_does_not_scan_automatically() {
         assert!(app.read(cx).scan_is_idle());
         assert!(app.read(cx).report().is_none());
         assert!(window.find("start-scan").visible());
+        #[cfg(windows)]
+        assert!(window.find("scan-admin-hint").visible());
     })
     .unwrap();
 }

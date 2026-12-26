@@ -6,7 +6,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Hunter 桌面端\n用法：hunter [REPORT.json]\n不带报告参数时只打开空工作区，点击「开始扫描」后才执行只读扫描。当前不是管理员时，点击扫描按钮会先请求 UAC；确认后在新窗口自动扫描，取消则保留当前界面。也可在界面中打开报告或导出 JSON/Markdown。"
+            "Hunter 桌面端\n用法：hunter [REPORT.json]\nWindows 桌面端扫描需要管理员权限。不带报告参数时只打开空工作区；点击「开始扫描」或「重新扫描」会先请求 UAC，确认后在新窗口以管理员身份自动只读扫描，取消则保留当前界面。也可在界面中打开报告或导出 JSON/Markdown。"
         );
         return;
     }

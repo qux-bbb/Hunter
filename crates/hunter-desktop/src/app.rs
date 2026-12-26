@@ -18,6 +18,29 @@ use crate::view_model::{
     initial_selection, report_markdown,
 };
 
+#[cfg(windows)]
+const SCAN_ADMIN_HINT: &str = "扫描需要管理员权限";
+#[cfg(windows)]
+const INITIAL_SCAN_MESSAGE: &str = "尚未扫描。本机扫描需要管理员权限；点击「开始扫描」并确认 UAC 后，将以管理员身份只读检查启动配置。";
+#[cfg(windows)]
+const LIST_EMPTY_SCAN_PROMPT: &str =
+    "尚未扫描。扫描需要管理员权限；点击右上角「开始扫描」并确认 UAC。";
+#[cfg(windows)]
+const DETAIL_EMPTY_SCAN_PROMPT: &str = "尚未扫描。本机扫描需要管理员权限；点击右上角「开始扫描」并确认 UAC 后，将以管理员身份只读检查本机自启动项。";
+#[cfg(windows)]
+const SCANNING_MESSAGE: &str =
+    "正在以管理员权限只读扫描启动配置和引用文件；不会运行、删除或修改任何启动项。";
+
+#[cfg(not(windows))]
+const INITIAL_SCAN_MESSAGE: &str = "尚未扫描。点击「开始扫描」按需检查本机启动配置；不会自动读取。";
+#[cfg(not(windows))]
+const LIST_EMPTY_SCAN_PROMPT: &str = "尚未扫描。点击「开始扫描」按需检查本机自启动项。";
+#[cfg(not(windows))]
+const DETAIL_EMPTY_SCAN_PROMPT: &str =
+    "尚未扫描。点击右上角「开始扫描」检查本机自启动项；不会读取或修改任何配置，直到你主动开始。";
+#[cfg(not(windows))]
+const SCANNING_MESSAGE: &str = "正在只读扫描启动配置和引用文件；不会运行、删除或修改任何启动项。";
+
 #[derive(Clone, Copy)]
 struct Palette {
     bg: Rgba,
@@ -240,7 +263,7 @@ impl HunterApp {
             ai_cancel: Arc::new(AtomicBool::new(false)),
             ai_status: AiStatus::Idle,
             ai_advice: None,
-            message: "尚未扫描。点击「开始扫描」按需检查本机启动配置；不会自动读取。".into(),
+            message: INITIAL_SCAN_MESSAGE.into(),
             subscriptions: Vec::new(),
         };
         let inputs = [
@@ -281,7 +304,7 @@ impl HunterApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = cancel.clone();
         self.scan_state = ScanState::Scanning;
-        self.message = "正在只读扫描启动配置和引用文件；不会运行、删除或修改任何启动项。".into();
+        self.message = SCANNING_MESSAGE.into();
         self.ai_preview = None;
         cx.notify();
         let options = ScanOptions::default();
@@ -728,6 +751,17 @@ impl HunterApp {
                     .on_click(cx.listener(Self::on_cancel_scan)),
             );
         }
+        #[cfg(windows)]
+        {
+            actions = actions.child(
+                div()
+                    .id("scan-admin-hint")
+                    .test_support()
+                    .text_xs()
+                    .text_color(p.accent)
+                    .child(SCAN_ADMIN_HINT),
+            );
+        }
         actions = actions
             .child(
                 Button::new(if self.report.is_some() {
@@ -1082,7 +1116,7 @@ impl HunterApp {
                 } else if matches!(self.scan_state, ScanState::Scanning) {
                     "正在扫描本机启动配置…"
                 } else {
-                    "尚未扫描。点击「开始扫描」按需检查本机自启动项。"
+                    LIST_EMPTY_SCAN_PROMPT
                 }))
         } else {
             div()
@@ -1143,13 +1177,11 @@ impl HunterApp {
             .flex_col()
             .gap_3();
         let Some(detail) = detail else {
-            return panel.child(
-                div().mt_8().text_color(p.muted).child(if has_report {
-                    "选择左侧启动项查看原始配置、事实依据和排查建议。"
-                } else {
-                    "尚未扫描。点击右上角「开始扫描」检查本机自启动项；不会读取或修改任何配置，直到你主动开始。"
-                }),
-            );
+            return panel.child(div().mt_8().text_color(p.muted).child(if has_report {
+                "选择左侧启动项查看原始配置、事实依据和排查建议。"
+            } else {
+                DETAIL_EMPTY_SCAN_PROMPT
+            }));
         };
         panel = panel
             .child(
