@@ -24,5 +24,8 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -12,6 +12,7 @@ use gpui_kit::*;
 use hunter_ai::{Advice, ContextPack, ContextSelection, Privacy, ProviderConfig};
 use hunter_core::{CoverageStatus, ScanOptions, ScanReport, Severity, util::sanitize_text};
 
+use crate::elevation::{self, ScanRequest};
 use crate::view_model::{
     CategoryFilter, DetailView, EntryRow, ScopeFilter, SourceFilter, build_rows, detail_for,
     initial_selection, report_markdown,
@@ -313,7 +314,20 @@ impl HunterApp {
     }
 
     fn on_rescan(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.request_scan(cx);
+        match elevation::prepare_scan() {
+            ScanRequest::RunHere => self.request_scan(cx),
+            ScanRequest::Relaunched => cx.quit(),
+            ScanRequest::Cancelled => {
+                self.message = "已取消管理员授权，未执行扫描。再次点击原扫描按钮可重新请求；也可以右键以管理员身份运行 Hunter。".into();
+                cx.notify();
+            }
+            ScanRequest::Failed(error) => {
+                self.message = format!(
+                    "无法请求管理员权限：{error}。可以再次点击原扫描按钮重试，或右键以管理员身份运行 Hunter。"
+                );
+                cx.notify();
+            }
+        }
     }
 
     fn on_cancel_scan(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1568,7 +1582,7 @@ fn labelled_list(title: &str, items: &[String], p: Palette) -> Div {
         .child(list)
 }
 
-pub fn run(initial_report: Option<ScanReport>) {
+pub fn run(initial_report: Option<ScanReport>, auto_scan: bool) {
     application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -1591,7 +1605,11 @@ pub fn run(initial_report: Option<ScanReport>) {
                 ..options
             };
             open_window(options, cx, move |window, cx| {
-                cx.new(|cx| HunterApp::new(window, cx, initial_report))
+                let view = cx.new(|cx| HunterApp::new(window, cx, initial_report));
+                if auto_scan {
+                    view.update(cx, |this, cx| this.request_scan(cx));
+                }
+                view
             })
             .detach_and_log_err(cx);
         });

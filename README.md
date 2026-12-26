@@ -14,7 +14,7 @@ Hunter 是一个只读、证据优先的自启动排查工具，面向 Windows �
 
 ### Windows 便携包
 
-解压后直接运行，不需要管理员权限：
+解压后直接运行，不需要预先以管理员身份启动；桌面端点击扫描按钮时可按 UAC 提示请求提升：
 
 ```powershell
 .\hunter-cli.exe scan
@@ -23,7 +23,11 @@ Hunter 是一个只读、证据优先的自启动排查工具，面向 Windows �
 .\hunter.exe hunter-report.json
 ```
 
-桌面端启动时**不会自动扫描**。不传报告参数时只打开空工作区，点击「开始扫描」后才读取本机启动配置；传入 `REPORT.json` 时只展示该报告快照，点击「重新扫描」才会读取当前系统。
+桌面端启动时**不会自动扫描**，也不会在启动时弹出 UAC。不传报告参数时只打开空工作区，点击「开始扫描」后才读取本机启动配置；传入 `REPORT.json` 时只展示该报告快照，点击「重新扫描」才会读取当前系统。
+
+在 Windows 上复用原「开始扫描」/「重新扫描」按钮：若当前 Hunter 不是管理员，点击后先弹出系统 UAC 请求；确认后启动新的管理员 Hunter 实例并自动执行只读扫描（原窗口关闭），以便读取更多受保护的任务定义；如果取消 UAC 或提权失败，保留当前界面并显示提示，不执行扫描。已经以管理员身份运行时直接在当前窗口扫描。应用本身仍为 `asInvoker`，不会绕过 UAC。
+
+CLI 不会自动请求 UAC；需要更高任务覆盖率时，请从“以管理员身份运行”的终端执行 `hunter-cli.exe scan`。
 
 ### Linux 便携包
 
@@ -47,7 +51,7 @@ Linux 桌面端需要可用的 X11/Wayland、图形驱动与常见桌面运行�
 | 奇怪的计划任务 | 展示隐藏、高权限、重复触发器、脚本宿主、编码命令和目标路径。只对事实组合给出线索；内置 Microsoft Windows 任务，以及位于 `\Microsoft\` 命名空间、Microsoft 作者、全部动作目标为有效 Microsoft 签名且位于 Microsoft 安装目录的隐藏更新任务，按基线处理。 |
 | Windows 根目录中的非系统可执行程序 | 只列出实际存在、角色为可执行程序且**直接位于 Windows 根目录**（`%SystemRoot%` 这一层，如 `C:\Windows\app.exe`）的非 Microsoft 系统签名目标。不包含 `System32`、`SysWOW64`、`WinSxS`、`Windows\Temp` 等子目录，也不把脚本、DLL/模块、命令、目录或缺失目标算进去。签名有效且签署者为 `Microsoft Corporation`、`Microsoft Windows`、`Microsoft Windows Publisher` 或 `Microsoft Windows Software Compatibility Publisher` 的系统基线（如 `C:\Windows\explorer.exe`）不列出；非 Microsoft 签名、未签名/无效/未知文件仍列出。桌面端和 CLI 均有筛选。 |
 
-Windows 采集：HKLM/HKCU 的 Run、RunOnce、策略 Run 及 32/64 位视图；同一位置、值名和展开命令仅在视图间重复时合并为一条，并把 `metadata.registry.view` 记为 `64,32`。另外采集启动文件夹（解析 `.lnk` 目标）、Winlogon Shell/Userinit/Taskman、自动启动的 Win32 服务及 `ServiceDll`，以及任务计划程序任务。普通用户无法列举 `System32\Tasks` 时，会回退到 `schtasks.exe /Query /XML` 枚举当前权限可见的任务，并保留“仍可能不完整”的说明。
+Windows 采集：HKLM/HKCU 的 Run、RunOnce、策略 Run 及 32/64 位视图；同一位置、值名和展开命令仅在视图间重复时合并为一条，并把 `metadata.registry.view` 记为 `64,32`。另外采集启动文件夹（解析 `.lnk` 目标）、Winlogon Shell/Userinit/Taskman、自动启动的 Win32 服务及 `ServiceDll`，以及任务计划程序任务。普通用户无法列举 `System32\Tasks` 时，会回退到 `schtasks.exe /Query /XML` 枚举当前权限可见的任务，并保留“仍可能不完整”的说明；桌面端可通过原扫描按钮的 UAC 提权重试以读取更多任务。
 
 Linux 采集：系统与当前用户的 systemd 服务、定时器、socket/path 激活单元（读取 wants/requires 链接和 drop-in），XDG 自启动项，系统/用户 crontab 与 cron.d，rc.local，SysV `S*.d` 启动链接。仅采用只读文件访问，不执行发现的命令。
 
@@ -91,6 +95,7 @@ DLL 检查默认合并内置关注名单（当前 15 项，来源见 [docs/dll-w
 - 右侧详情同时显示原始配置、附加字段、规则解释、正常解释、下一步和逐条事实依据。
 - “打开报告…”读取 CLI 或桌面端导出的 JSON，用于离线复核；“导出 JSON + Markdown”把当前报告写入指定目录。
 - 扫描和 AI 请求在后台任务中执行。取消或发起新操作会使旧代次的结果失效，旧结果不会覆盖新界面。
+- Windows 下点击「开始扫描」或「重新扫描」时，非管理员会先请求 UAC 并启动新的管理员实例自动扫描；取消或失败会保留当前窗口与已有结果。没有单独的提权按钮，也不会静默提权。
 - 主题跟随 GPUI Kit 的明暗设置；主要操作和列表行具有可访问名称。
 
 ## 可选 AI 助手

@@ -6,11 +6,15 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Hunter 桌面端\n用法：hunter [REPORT.json]\n不带报告参数时只打开空工作区，点击「开始扫描」后才执行只读扫描。也可在界面中打开报告或导出 JSON/Markdown。"
+            "Hunter 桌面端\n用法：hunter [REPORT.json]\n不带报告参数时只打开空工作区，点击「开始扫描」后才执行只读扫描。当前不是管理员时，点击扫描按钮会先请求 UAC；确认后在新窗口自动扫描，取消则保留当前界面。也可在界面中打开报告或导出 JSON/Markdown。"
         );
         return;
     }
-    let initial = args.first().and_then(|path| {
+    let auto_scan = args
+        .iter()
+        .any(|arg| arg == hunter_desktop::ELEVATED_SCAN_ARG);
+    let report_arg = args.iter().find(|arg| !arg.starts_with("--"));
+    let initial = report_arg.and_then(|path| {
         match fs::read_to_string(path)
             .map_err(|error| format!("无法读取 {path}：{error}"))
             .and_then(|text| {
@@ -24,5 +28,5 @@ fn main() {
             }
         }
     });
-    hunter_desktop::run(initial);
+    hunter_desktop::run(initial, auto_scan);
 }

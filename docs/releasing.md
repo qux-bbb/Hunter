@@ -66,7 +66,7 @@ bash scripts/package-linux.sh -NoBuild   # 若脚本不带 -NoBuild，会先自�
 
 ## 已知限制
 
-- 不提供启动项删除、隔离、提权执行或自动修复。
+- 不提供启动项删除、隔离或自动修复，也不以管理员身份执行任何启动项；UAC 提权只用于桌面端的只读扫描。
 - DLL 规则只分析静态导入表和一层同目录文件，不能证明 DLL 在运行时实际加载。
 - Windows 目录可写性当前为未知，未生成 `path.parent_writable`。
 - systemd 配置解析覆盖常见服务/定时器/激活单元与 drop-in，但不是完整 systemd 语义模拟器。
