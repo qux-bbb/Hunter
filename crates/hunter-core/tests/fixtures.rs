@@ -146,6 +146,19 @@ impl Probe for FakeProbe {
             SignatureState::Unknown
         }
     }
+
+    fn signature_inspection(&self, path: &Path) -> SignatureInspection {
+        let state = self.signature(path);
+        let signer = path
+            .to_string_lossy()
+            .contains("microsoft-signed")
+            .then(|| "Microsoft Corporation".to_string());
+        SignatureInspection {
+            state,
+            signer,
+            signer_cert_sha256: None,
+        }
+    }
 }
 
 fn missing(path: &Path) -> PathObservation {
@@ -226,6 +239,7 @@ fn build_fake_report() -> hunter_core::ScanReport {
     let denied = r"C:\Locked\entry.exe";
     let missing_path = r"C:\Missing\gone.exe";
     let system_path = r"C:\Windows\runtime-host.exe";
+    let builtin_target = r"C:\Windows\System32\microsoft-signed-maintenance.exe";
 
     let mut temp_obs = path_observation(temp);
     temp_obs.hidden_reasons = vec!["隐藏属性：hidden-tool.exe".into()];
@@ -243,25 +257,35 @@ fn build_fake_report() -> hunter_core::ScanReport {
         (denied.into(), denied_obs),
         (missing_path.into(), missing(Path::new(missing_path))),
         (system_path.into(), system_obs),
+        (builtin_target.into(), path_observation(builtin_target)),
     ]);
-    let pe = HashMap::from([(
-        signed.to_string(),
-        PeObservation {
-            imports: PeImports {
-                imports: vec!["VERSION.dll".into()],
-                delay_imports: vec![],
+    let pe = HashMap::from([
+        (
+            signed.to_string(),
+            PeObservation {
+                imports: PeImports {
+                    imports: vec!["VERSION.dll".into()],
+                    delay_imports: vec![],
+                },
+                candidates: vec![DllCandidate {
+                    name: "version.dll".into(),
+                    path: r"C:\Apps\version.dll".into(),
+                    signature: SignatureState::Invalid,
+                    signer: None,
+                    signer_cert_sha256: None,
+                    imported: true,
+                    watched: false,
+                }],
             },
-            candidates: vec![DllCandidate {
-                name: "version.dll".into(),
-                path: r"C:\Apps\version.dll".into(),
-                signature: SignatureState::Invalid,
-                signer: None,
-                signer_cert_sha256: None,
-                imported: true,
-                watched: false,
-            }],
-        },
-    )]);
+        ),
+        (
+            builtin_target.to_string(),
+            PeObservation {
+                imports: PeImports::default(),
+                candidates: vec![],
+            },
+        ),
+    ]);
     let probe = FakeProbe { observations, pe };
     let env = EnvironmentInfo {
         temp_dirs: vec![PathBuf::from(r"C:\Temp")],
@@ -292,21 +316,25 @@ fn build_fake_report() -> hunter_core::ScanReport {
         "powershell",
         "fixture",
     ));
-    let builtin = CollectedEntry::new(entry(
+    let mut builtin_entry = entry(
         SourceKind::ScheduledTask,
         r"\Microsoft\Windows\Maintenance\Demo",
-        r"powershell.exe -File C:\Windows\System32\maintenance.ps1",
-        vec![target(
-            r"C:\Windows\System32\maintenance.ps1",
-            TargetRole::Script,
-        )],
-    ))
-    .with_fact(EntryFact::new("task.hidden", "Hidden=true", "fixture"))
-    .with_fact(EntryFact::new(
-        "task.high_privilege",
-        "HighestAvailable",
-        "fixture",
-    ));
+        builtin_target,
+        vec![target(builtin_target, TargetRole::Executable)],
+    );
+    builtin_entry
+        .metadata
+        .insert("task.source".into(), "schtasks".into());
+    builtin_entry
+        .metadata
+        .insert("task.com_handlers".into(), "0".into());
+    let builtin = CollectedEntry::new(builtin_entry)
+        .with_fact(EntryFact::new("task.hidden", "Hidden=true", "fixture"))
+        .with_fact(EntryFact::new(
+            "task.high_privilege",
+            "HighestAvailable",
+            "fixture",
+        ));
 
     let collection = Collection {
         entries: vec![
@@ -655,6 +683,9 @@ fn scan_hidden_task(
         vec![target(target_path, TargetRole::Executable)],
     );
     startup.metadata.insert("task.author".into(), author.into());
+    startup
+        .metadata
+        .insert("task.source".into(), "schtasks".into());
     let collected = CollectedEntry::new(startup).with_fact(EntryFact::new(
         "task.hidden",
         "任务定义设置 Hidden=true",
@@ -680,6 +711,320 @@ fn scan_hidden_task(
         "fixture",
         1_700_000_000,
     )
+}
+
+fn scan_windows_builtin_task(
+    task_name: &str,
+    source: Option<&str>,
+    source_relative: Option<&str>,
+    target_path: &str,
+    signature: SignatureInspection,
+) -> hunter_core::ScanReport {
+    let mut startup = entry(
+        SourceKind::ScheduledTask,
+        task_name,
+        target_path,
+        vec![target(target_path, TargetRole::Executable)],
+    );
+    if let Some(source) = source {
+        startup.metadata.insert("task.source".into(), source.into());
+    }
+    if let Some(relative) = source_relative {
+        startup
+            .metadata
+            .insert("task.source_relative".into(), relative.into());
+    }
+    startup
+        .metadata
+        .insert("task.com_handlers".into(), "0".into());
+    let collected = CollectedEntry::new(startup).with_fact(EntryFact::new(
+        "task.hidden",
+        "任务定义设置 Hidden=true",
+        "fixture",
+    ));
+    scan_with(
+        Collection {
+            entries: vec![collected],
+            coverage: vec![],
+        },
+        &EnvironmentInfo {
+            temp_dirs: vec![],
+            windows_dir: Some(PathBuf::from(r"C:\Windows")),
+            env: vec![
+                ("ProgramFiles".into(), r"C:\Program Files".into()),
+                ("ProgramFiles(x86)".into(), r"C:\Program Files (x86)".into()),
+                ("ProgramData".into(), r"C:\ProgramData".into()),
+            ],
+            hidden_exclusions: vec![],
+        },
+        &RootExecutableProbe { signature },
+        &[],
+        "fixture",
+        1_700_000_000,
+    )
+}
+
+#[test]
+fn windows_builtin_baseline_requires_real_source_and_action_evidence() {
+    let microsoft_signed = SignatureInspection {
+        state: SignatureState::Valid,
+        signer: Some("Microsoft Corporation".into()),
+        signer_cert_sha256: Some("a".repeat(64)),
+    };
+    let target = r"C:\Windows\System32\microsoft-signed-maintenance.exe";
+
+    let no_leading_slash = scan_windows_builtin_task(
+        r"Microsoft\Windows\Maintenance\Demo",
+        Some("schtasks"),
+        None,
+        target,
+        microsoft_signed.clone(),
+    );
+    assert!(
+        !no_leading_slash
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id.starts_with("HUNTER-TASK-")),
+        "canonicalized schtasks path must match the Windows baseline"
+    );
+
+    let direct = scan_windows_builtin_task(
+        r"\Microsoft\Windows\Maintenance\Demo",
+        Some("tasks_directory"),
+        Some(r"\Microsoft\Windows\Maintenance\Demo"),
+        target,
+        microsoft_signed.clone(),
+    );
+    assert!(
+        !direct
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id.starts_with("HUNTER-TASK-")),
+        "verified direct task source and Microsoft action must be baseline"
+    );
+
+    let cases = [
+        (
+            "forged URI",
+            r"\Microsoft\Windows\Maintenance\Demo",
+            Some("tasks_directory"),
+            Some(r"\Vendor\Updater"),
+            target,
+            microsoft_signed.clone(),
+        ),
+        (
+            "missing source",
+            r"\Microsoft\Windows\Maintenance\Demo",
+            None,
+            None,
+            target,
+            microsoft_signed.clone(),
+        ),
+        (
+            "non-Microsoft signer",
+            r"\Microsoft\Windows\Maintenance\Demo",
+            Some("schtasks"),
+            None,
+            target,
+            SignatureInspection {
+                signer: Some("Contoso Ltd.".into()),
+                ..microsoft_signed.clone()
+            },
+        ),
+        (
+            "target outside Microsoft install location",
+            r"\Microsoft\Windows\Maintenance\Demo",
+            Some("schtasks"),
+            None,
+            r"C:\Users\q\AppData\Local\microsoft-signed-updater.exe",
+            microsoft_signed.clone(),
+        ),
+        (
+            "invalid signature",
+            r"\Microsoft\Windows\Maintenance\Demo",
+            Some("schtasks"),
+            None,
+            target,
+            SignatureInspection {
+                state: SignatureState::Invalid,
+                ..microsoft_signed.clone()
+            },
+        ),
+    ];
+    for (label, task_name, source, source_relative, target_path, signature) in cases {
+        let report =
+            scan_windows_builtin_task(task_name, source, source_relative, target_path, signature);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "HUNTER-TASK-002"),
+            "Windows baseline must not suppress hidden task when {label} is missing or invalid"
+        );
+    }
+}
+
+#[test]
+fn windows_builtin_baseline_requires_resolved_com_handlers_and_keeps_strong_indicators() {
+    let microsoft_signed = SignatureInspection {
+        state: SignatureState::Valid,
+        signer: Some("Microsoft Windows".into()),
+        signer_cert_sha256: Some("a".repeat(64)),
+    };
+    let env = EnvironmentInfo {
+        temp_dirs: vec![],
+        windows_dir: Some(PathBuf::from(r"C:\Windows")),
+        env: vec![],
+        hidden_exclusions: vec![],
+    };
+    let hidden = || EntryFact::new("task.hidden", "任务定义设置 Hidden=true", "fixture");
+
+    let mut unresolved = entry(
+        SourceKind::ScheduledTask,
+        r"\Microsoft\Windows\WDI\ResolutionHost",
+        "",
+        vec![],
+    );
+    unresolved
+        .metadata
+        .insert("task.source".into(), "schtasks".into());
+    unresolved
+        .metadata
+        .insert("task.com_handlers".into(), "1".into());
+    unresolved
+        .metadata
+        .insert("task.com_handler_targets".into(), "0".into());
+    let unresolved_report = scan_with(
+        Collection {
+            entries: vec![CollectedEntry::new(unresolved).with_fact(hidden())],
+            coverage: vec![],
+        },
+        &env,
+        &RootExecutableProbe {
+            signature: microsoft_signed.clone(),
+        },
+        &[],
+        "fixture",
+        1_700_000_000,
+    );
+    assert!(
+        unresolved_report
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "HUNTER-TASK-002")
+    );
+
+    let mut resolved = entry(
+        SourceKind::ScheduledTask,
+        r"\Microsoft\Windows\WDI\ResolutionHost",
+        r"C:\Windows\System32\wdi.dll",
+        vec![target(r"C:\Windows\System32\wdi.dll", TargetRole::Module)],
+    );
+    resolved
+        .metadata
+        .insert("task.source".into(), "schtasks".into());
+    resolved
+        .metadata
+        .insert("task.com_handlers".into(), "1".into());
+    resolved
+        .metadata
+        .insert("task.com_handler_targets".into(), "1".into());
+    let resolved_report = scan_with(
+        Collection {
+            entries: vec![CollectedEntry::new(resolved).with_fact(hidden())],
+            coverage: vec![],
+        },
+        &env,
+        &RootExecutableProbe {
+            signature: microsoft_signed.clone(),
+        },
+        &[],
+        "fixture",
+        1_700_000_000,
+    );
+    assert!(
+        !resolved_report
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id.starts_with("HUNTER-TASK-"))
+    );
+
+    let mut strong = entry(
+        SourceKind::ScheduledTask,
+        r"\Microsoft\Windows\Maintenance\Demo",
+        r"C:\Windows\System32\microsoft-signed-maintenance.exe",
+        vec![target(
+            r"C:\Windows\System32\microsoft-signed-maintenance.exe",
+            TargetRole::Executable,
+        )],
+    );
+    strong
+        .metadata
+        .insert("task.source".into(), "schtasks".into());
+    strong
+        .metadata
+        .insert("task.com_handlers".into(), "0".into());
+    let strong_report = scan_with(
+        Collection {
+            entries: vec![CollectedEntry::new(strong).with_fact(hidden()).with_fact(
+                EntryFact::new("task.encoded_command", "encoded command preview", "fixture"),
+            )],
+            coverage: vec![],
+        },
+        &env,
+        &RootExecutableProbe {
+            signature: microsoft_signed.clone(),
+        },
+        &[],
+        "fixture",
+        1_700_000_000,
+    );
+    assert!(strong_report.findings.iter().any(|finding| {
+        finding.rule_id == "HUNTER-TASK-001" && finding.severity == Severity::High
+    }));
+
+    let mut script_host = entry(
+        SourceKind::ScheduledTask,
+        r"\Microsoft\Windows\Maintenance\Demo",
+        r"C:\Windows\System32\microsoft-signed-maintenance.exe",
+        vec![target(
+            r"C:\Windows\System32\microsoft-signed-maintenance.exe",
+            TargetRole::Executable,
+        )],
+    );
+    script_host
+        .metadata
+        .insert("task.source".into(), "schtasks".into());
+    script_host
+        .metadata
+        .insert("task.com_handlers".into(), "0".into());
+    let script_host_report = scan_with(
+        Collection {
+            entries: vec![
+                CollectedEntry::new(script_host)
+                    .with_fact(hidden())
+                    .with_fact(EntryFact::new(
+                        "task.action_script_host",
+                        "cmd.exe",
+                        "fixture",
+                    )),
+            ],
+            coverage: vec![],
+        },
+        &env,
+        &RootExecutableProbe {
+            signature: microsoft_signed,
+        },
+        &[],
+        "fixture",
+        1_700_000_000,
+    );
+    assert!(
+        script_host_report
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "HUNTER-TASK-001")
+    );
 }
 
 #[test]

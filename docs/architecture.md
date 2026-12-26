@@ -25,10 +25,10 @@ crates/
 ## 安全约束
 
 - 不执行启动项、命令行片段或计划任务动作，不通过 shell/PowerShell 展开发现的内容。
-- PE 解析器只读字节并检查边界，不把文件映射为模块。任务 XML 先按 BOM、无 BOM 的 UTF-16 特征或 XML 编码声明解码（UTF-8/UTF-16/常见声明编码），再交给不解析外部实体的 `roxmltree`；无法解码时保留覆盖缺口。
+- PE 解析器只读字节并检查边界，不把文件映射为模块。任务 XML 先按 BOM、无 BOM 的 UTF-16 特征或 XML 编码声明解码（UTF-8/UTF-16/常见声明编码），再交给不解析外部实体的 `roxmltree`；无法解码时保留覆盖缺口。任务名统一为带前导反斜杠的路径，并记录真实来源；`rundll32`/`regsvr32` 的相对模块参数按宿主目录解析；COM Handler 的 `ClassId` 只读查询 `HKCR\CLSID\...\InprocServer32`/`LocalServer32`，解析出的组件作为动作目标接受常规 PE 与签名检查。
 - 权限检查只用属性读取和目录枚举；不修改 ACL、不写权限探针、不静默提权。Windows 桌面端扫描本机需要管理员权限；仅在用户点击原扫描按钮且当前非管理员时，通过系统 UAC 请求启动一个只读扫描实例；取消或失败不扫描。CLI 不自动请求提权。
 - 唯一主动调用系统工具的回退是 Windows 任务枚举中的固定参数 `schtasks.exe /Query /XML`，带 `CREATE_NO_WINDOW`，不执行任务内容。
-- WinVerifyTrust 使用 `WTD_CACHE_ONLY_URL_RETRIEVAL`、`WTD_REVOCATION_CHECK_NONE`、`WTD_REVOKE_NONE`，不在扫描时访问网络。无法判定的结果为未知；只有明确的无效/未签名才输入 DLL 规则。
+- WinVerifyTrust 使用 `WTD_CACHE_ONLY_URL_RETRIEVAL`、`WTD_REVOCATION_CHECK_NONE`、`WTD_REVOKE_NONE`，不在扫描时访问网络。嵌入签名缺失时，只读查询系统 Catalog 并再次用 WinVerifyTrust 验证；Catalog 签名的 Windows 组件可得到有效 Microsoft 签名。无法判定的结果为未知；只有明确的无效/未签名才输入 DLL 规则。
 - 来自系统的文本在终端、Markdown 和 GUI 中均经过控制字符清理，避免终端转义注入。
 
 ## 桌面端

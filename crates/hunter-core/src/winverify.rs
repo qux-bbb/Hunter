@@ -1,19 +1,26 @@
 //! Offline Authenticode presence/validity check through WinVerifyTrust.
 
+use std::fs::File;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use windows::Win32::Foundation::{HANDLE, HWND, TRUST_E_NOSIGNATURE};
+use windows::Win32::Security::Cryptography::Catalog::{
+    CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
+};
 use windows::Win32::Security::Cryptography::{
     CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_SHA256_HASH_PROP_ID, CertGetCertificateContextProperty,
     CertGetNameStringW,
 };
 use windows::Win32::Security::WinTrust::{
-    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
-    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
-    WTHelperProvDataFromStateData, WinVerifyTrust,
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_FILE_INFO,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE,
+    WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows::core::PCWSTR;
 
@@ -24,6 +31,16 @@ use crate::probe::{SignatureInspection, SignatureState};
 /// identities to decide whether a same-directory DLL belongs to the same
 /// signed software payload as its startup target.
 pub fn verify_offline_with_signer(path: &Path) -> SignatureInspection {
+    let embedded = verify_embedded_offline(path);
+    if embedded.state == SignatureState::Unsigned
+        && let Some(catalog) = verify_catalog_offline(path)
+    {
+        return catalog;
+    }
+    embedded
+}
+
+fn verify_embedded_offline(path: &Path) -> SignatureInspection {
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -84,6 +101,148 @@ pub fn verify_offline_with_signer(path: &Path) -> SignatureInspection {
         state,
         signer,
         signer_cert_sha256,
+    }
+}
+
+fn verify_catalog_offline(path: &Path) -> Option<SignatureInspection> {
+    let file = File::open(path).ok()?;
+    let file_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let algorithm: Vec<u16> = "SHA256\0".encode_utf16().collect();
+    let mut admin: isize = 0;
+    unsafe {
+        CryptCATAdminAcquireContext2(&mut admin, None, PCWSTR(algorithm.as_ptr()), None, None)
+            .ok()?;
+    }
+    let admin = CatalogAdmin(admin);
+    let file_handle = HANDLE(file.as_raw_handle());
+    let mut hash_length = 0u32;
+    // The first call is expected to fail with ERROR_INSUFFICIENT_BUFFER while
+    // returning the required buffer size; a zero size means no hash is available.
+    let _ = unsafe {
+        CryptCATAdminCalcHashFromFileHandle2(admin.0, file_handle, &mut hash_length, None, None)
+    };
+    if hash_length == 0 {
+        return None;
+    }
+    let mut hash = vec![0u8; hash_length as usize];
+    unsafe {
+        CryptCATAdminCalcHashFromFileHandle2(
+            admin.0,
+            file_handle,
+            &mut hash_length,
+            Some(hash.as_mut_ptr()),
+            None,
+        )
+        .ok()?;
+    }
+    hash.truncate(hash_length as usize);
+    let catalog = unsafe { CryptCATAdminEnumCatalogFromHash(admin.0, &hash, None, None) };
+    if catalog == 0 {
+        return None;
+    }
+    let _catalog = CatalogContext {
+        admin: admin.0,
+        context: catalog,
+    };
+    let mut catalog_info = CATALOG_INFO {
+        cbStruct: size_of::<CATALOG_INFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        CryptCATCatalogInfoFromContext(catalog, &mut catalog_info, 0).ok()?;
+    }
+    let member_tag = catalog_member_tag(&hash);
+    let mut catalog_data = WINTRUST_CATALOG_INFO {
+        cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+        dwCatalogVersion: 0,
+        pcwszCatalogFilePath: PCWSTR(catalog_info.wszCatalogFile.as_ptr()),
+        pcwszMemberTag: PCWSTR(member_tag.as_ptr()),
+        pcwszMemberFilePath: PCWSTR(file_wide.as_ptr()),
+        hMemberFile: file_handle,
+        pbCalculatedFileHash: hash.as_mut_ptr(),
+        cbCalculatedFileHash: hash.len() as u32,
+        pcCatalogContext: std::ptr::null_mut(),
+        hCatAdmin: admin.0,
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        pPolicyCallbackData: std::ptr::null_mut(),
+        pSIPClientData: std::ptr::null_mut(),
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_CATALOG,
+        Anonymous: windows::Win32::Security::WinTrust::WINTRUST_DATA_0 {
+            pCatalog: &mut catalog_data,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        hWVTStateData: HANDLE::default(),
+        pwszURLReference: windows::core::PWSTR::null(),
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        dwUIContext: Default::default(),
+        pSignatureSettings: std::ptr::null_mut(),
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let result = unsafe {
+        WinVerifyTrust(
+            HWND(std::ptr::null_mut()),
+            &mut action,
+            &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
+        )
+    };
+    let inspection = if result == 0 {
+        let (signer, signer_cert_sha256) = unsafe { signer_details(data.hWVTStateData) };
+        SignatureInspection {
+            state: SignatureState::Valid,
+            signer,
+            signer_cert_sha256,
+        }
+    } else {
+        SignatureInspection {
+            state: SignatureState::Invalid,
+            signer: None,
+            signer_cert_sha256: None,
+        }
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    let _ = unsafe {
+        WinVerifyTrust(
+            HWND(std::ptr::null_mut()),
+            &mut action,
+            &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
+        )
+    };
+    Some(inspection)
+}
+
+fn catalog_member_tag(hash: &[u8]) -> Vec<u16> {
+    let mut tag = String::with_capacity(hash.len() * 2 + 1);
+    for byte in hash {
+        use std::fmt::Write as _;
+        let _ = write!(tag, "{byte:02X}");
+    }
+    tag.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct CatalogAdmin(isize);
+
+impl Drop for CatalogAdmin {
+    fn drop(&mut self) {
+        let _ = unsafe { CryptCATAdminReleaseContext(self.0, 0) };
+    }
+}
+
+struct CatalogContext {
+    admin: isize,
+    context: isize,
+}
+
+impl Drop for CatalogContext {
+    fn drop(&mut self) {
+        let _ = unsafe { CryptCATAdminReleaseCatalogContext(self.admin, self.context, 0) };
     }
 }
 
@@ -162,4 +321,37 @@ unsafe fn certificate_display_name(
     String::from_utf16(&buffer)
         .ok()
         .filter(|name| !name.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_signed_system_binary_is_verified_when_present() {
+        let Some(windows_dir) = std::env::var_os("SystemRoot") else {
+            return;
+        };
+        for relative in [
+            r"System32\wdi.dll",
+            r"System32\usbceip.dll",
+            r"System32\WinBioPlugIns\FaceFodUninstaller.exe",
+            r"System32\RAServer.exe",
+        ] {
+            let path = Path::new(&windows_dir).join(relative);
+            if !path.is_file() {
+                continue;
+            }
+            let signature = verify_offline_with_signer(&path);
+            assert_eq!(signature.state, SignatureState::Valid, "{relative}");
+            assert!(
+                signature
+                    .signer
+                    .as_deref()
+                    .is_some_and(crate::probe::is_microsoft_publisher_name),
+                "unexpected signer for {relative}: {:?}",
+                signature.signer
+            );
+        }
+    }
 }

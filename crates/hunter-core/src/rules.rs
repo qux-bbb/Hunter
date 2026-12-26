@@ -8,7 +8,7 @@ use crate::model::{Fact, Finding, ScanReport, Severity, StartupEntry};
 use crate::probe::is_microsoft_publisher_name;
 use crate::util::normalized_for_compare;
 
-pub const RULESET_VERSION: &str = "2026.12.8";
+pub const RULESET_VERSION: &str = "2026.12.9";
 pub const RULE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,14 +68,14 @@ pub const RULES: &[RuleInfo] = &[
         title: "计划任务包含可疑组合",
         category: "scheduled_task",
         default_severity: Severity::Medium,
-        description: "隐藏任务、高权限、高频触发与脚本宿主、编码命令、临时路径等事实的组合。单项常见行为不直接升级。",
+        description: "隐藏任务、高权限、高频触发与脚本宿主、编码命令、临时路径等事实的组合。单项常见行为不直接升级；Microsoft 内置任务仅在真实来源和动作证据通过时按基线处理，强组合仍会触发。",
     },
     RuleInfo {
         id: "HUNTER-TASK-002",
         title: "计划任务被隐藏",
         category: "scheduled_task",
         default_severity: Severity::Low,
-        description: "任务定义设置 Hidden=true；隐藏任务也可能由正常软件创建。",
+        description: "任务定义设置 Hidden=true；隐藏任务也可能由正常软件创建。Microsoft 内置任务仅在真实来源和动作证据通过时按基线处理。",
     },
 ];
 
@@ -356,13 +356,11 @@ fn evaluate_task(
     let location_soft = !in_windows.is_empty();
     let _ = location_soft;
     // Built-in Microsoft tasks commonly use hidden + highest privileges for
-    // maintenance. Those two facts alone are baseline behaviour, not a lead.
+    // maintenance. Suppress those weak combinations only when the task's real
+    // source and its action components support the Microsoft baseline.
     // Strong indicators (temporary action, encoded command) still apply.
-    let builtin_microsoft = entry
-        .name
-        .to_ascii_lowercase()
-        .starts_with("\\microsoft\\windows\\");
-    let microsoft_baseline = builtin_microsoft || is_microsoft_update_task(entry, facts);
+    let microsoft_baseline =
+        is_verified_windows_builtin_task(entry, facts) || is_microsoft_update_task(entry, facts);
 
     let mut reasons: Vec<&'static str> = Vec::new();
     let mut involved: Vec<&Fact> = Vec::new();
@@ -443,7 +441,7 @@ fn evaluate_task(
             entry_ids: vec![entry.id.clone()],
             fact_ids: involved_ids.iter().cloned().collect(),
             summary: format!("计划任务「{}」同时具有：{}。", entry.name, reasons.join("；")),
-            explanation: format!("这些事实来自任务定义：{location}。规则只说明它们组合在一起值得优先核对，不表示任务由攻击者创建。任务定义中的触发器和动作应结合软件来源一起判断。"),
+            explanation: format!("这些事实来自任务定义：{location}。规则只说明它们组合在一起值得优先核对，不表示任务由攻击者创建。Microsoft 内置任务基线会核验真实任务来源、动作组件位置和有效 Microsoft 签名；未通过核验的任务仍会进入本规则。任务定义中的触发器和动作应结合软件来源一起判断。"),
             benign_explanations: vec![
                 "软件使用隐藏任务避免打扰用户，例如后台更新或维护。".into(),
                 "企业管理系统可能用高权限脚本部署更新或收集资产信息。".into(),
@@ -467,7 +465,7 @@ fn evaluate_task(
             entry_ids: vec![entry.id.clone()],
             fact_ids: involved_ids.into_iter().collect(),
             summary: format!("计划任务「{}」设置了隐藏标志。", entry.name),
-            explanation: "隐藏的任务定义通常不会在普通任务列表视图中突出显示。许多软件安装器、更新器也会这样做。".into(),
+            explanation: "隐藏的任务定义通常不会在普通任务列表视图中突出显示。许多软件安装器、更新器也会这样做。Microsoft 内置任务基线会核验真实任务来源、动作组件位置和有效 Microsoft 签名；未通过核验的任务仍会保留为低优先级候选。".into(),
             benign_explanations: vec![
                 "软件安装器或更新器故意隐藏后台维护任务。".into(),
                 "系统组件出于界面简洁而设置隐藏。".into(),
@@ -479,13 +477,92 @@ fn evaluate_task(
     }
 }
 
+fn canonical_task_path(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.starts_with('\\') {
+        trimmed.to_string()
+    } else {
+        format!("\\{trimmed}")
+    }
+}
+
+fn task_source_matches(entry: &StartupEntry, prefix: &str) -> bool {
+    let task_path = canonical_task_path(&entry.name).to_ascii_lowercase();
+    if !task_path.starts_with(prefix) {
+        return false;
+    }
+    match entry.metadata.get("task.source").map(String::as_str) {
+        Some("tasks_directory") => entry
+            .metadata
+            .get("task.source_relative")
+            .map(|relative| canonical_task_path(relative).to_ascii_lowercase())
+            .is_some_and(|relative| relative.starts_with(prefix) && relative == task_path),
+        Some("schtasks") => true,
+        _ => false,
+    }
+}
+
+fn is_verified_windows_builtin_task(entry: &StartupEntry, facts: &[&Fact]) -> bool {
+    if !task_source_matches(entry, "\\microsoft\\windows\\") {
+        return false;
+    }
+    if !facts_of(facts, "task.action_script_host").is_empty() {
+        return false;
+    }
+    if !com_handlers_resolved(entry) {
+        return false;
+    }
+    let targets: BTreeSet<String> = entry
+        .launch
+        .targets
+        .iter()
+        .map(|target| normalized_for_compare(Path::new(&target.path)))
+        .collect();
+    if targets.is_empty() {
+        return false;
+    }
+    let signatures = facts_of(facts, "pe.signature");
+    targets.iter().all(|target| {
+        let matching: Vec<_> = signatures
+            .iter()
+            .filter(|fact| {
+                data_str(fact, "path")
+                    .is_some_and(|path| normalized_for_compare(Path::new(path)) == *target)
+            })
+            .collect();
+        !matching.is_empty()
+            && matching.iter().all(|fact| {
+                data_str(fact, "signature") == Some("valid")
+                    && data_str(fact, "signer").is_some_and(is_microsoft_publisher_name)
+                    && data_bool(fact, "microsoft_install_location")
+            })
+    })
+}
+
+fn com_handlers_resolved(entry: &StartupEntry) -> bool {
+    let declared = entry
+        .metadata
+        .get("task.com_handlers")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if declared == 0 {
+        return true;
+    }
+    entry
+        .metadata
+        .get("task.com_handler_targets")
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|resolved| resolved == declared)
+}
+
 fn is_microsoft_update_task(entry: &StartupEntry, facts: &[&Fact]) -> bool {
-    if !entry
-        .name
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("\\microsoft\\")
-    {
+    if !task_source_matches(entry, "\\microsoft\\") {
+        return false;
+    }
+    if !facts_of(facts, "task.action_script_host").is_empty() {
+        return false;
+    }
+    if !com_handlers_resolved(entry) {
         return false;
     }
     if !entry

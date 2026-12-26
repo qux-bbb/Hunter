@@ -9,7 +9,8 @@ use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
 use roxmltree::{Document, Node};
 use winreg::RegKey;
 use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY,
+    KEY_WOW64_64KEY,
 };
 
 use crate::collectors::command::{
@@ -601,7 +602,15 @@ fn collect_tasks(roots: &WindowsRoots) -> Collection {
             }
         };
         match parse_task_xml(&text, &path, &relative, &roots.env) {
-            Ok(Some(item)) => {
+            Ok(Some(mut item)) => {
+                item.entry
+                    .metadata
+                    .insert("task.source".into(), "tasks_directory".into());
+                item.entry.metadata.insert(
+                    "task.source_relative".into(),
+                    sanitize_text(&normalize_task_name(&relative)),
+                );
+                attach_com_handler_components(&mut item, roots);
                 existing_names.insert(item.entry.name.to_ascii_lowercase());
                 collection.entries.push(item);
             }
@@ -765,6 +774,10 @@ fn collect_tasks_via_schtasks(
         match parse_task_xml(xml, Path::new("Task Scheduler"), "Task", &roots.env) {
             Ok(Some(mut item)) => {
                 item.entry.origin = format!("Task Scheduler：{}", item.entry.name);
+                item.entry
+                    .metadata
+                    .insert("task.source".into(), "schtasks".into());
+                attach_com_handler_components(&mut item, roots);
                 for fact in &mut item.facts {
                     fact.evidence = item.entry.origin.clone();
                 }
@@ -775,6 +788,131 @@ fn collect_tasks_via_schtasks(
         }
     }
     Ok((items, errors, checked))
+}
+
+fn normalize_task_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.starts_with('\\') {
+        trimmed.to_string()
+    } else {
+        format!("\\{trimmed}")
+    }
+}
+
+fn is_absolute_windows_path(path: &str) -> bool {
+    let path = path.trim();
+    let bytes = path.as_bytes();
+    path.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+fn normalize_com_clsid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    let parts: Vec<&str> = inner.split('-').collect();
+    let expected_lengths = [8, 4, 4, 4, 12];
+    if parts.len() != expected_lengths.len()
+        || !parts.iter().zip(expected_lengths).all(|(part, length)| {
+            part.len() == length && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    {
+        return None;
+    }
+    Some(format!("{{{}}}", inner.to_ascii_uppercase()))
+}
+
+fn resolve_com_handler_server(class_id: &str, env: &[(String, String)]) -> Option<String> {
+    let class_key = format!(r"CLSID\{class_id}");
+    let root = RegKey::predef(HKEY_CLASSES_ROOT);
+    for server_key in ["InprocServer32", "LocalServer32"] {
+        for flags in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            let Ok(key) =
+                root.open_subkey_with_flags(format!(r"{class_key}\{server_key}"), KEY_READ | flags)
+            else {
+                continue;
+            };
+            let Ok(raw) = key.get_value::<String, _>("") else {
+                continue;
+            };
+            if let Some(path) = registered_server_path(&raw, env) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn registered_server_path(raw: &str, env: &[(String, String)]) -> Option<String> {
+    let expanded = expand_windows_path(raw, env);
+    let trimmed = expanded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or(trimmed);
+    if Path::new(unquoted).is_file() {
+        return Some(unquoted.to_string());
+    }
+    for token in split_command_line(trimmed) {
+        let candidate = token.trim_matches('"');
+        if Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn attach_com_handler_components(item: &mut CollectedEntry, roots: &WindowsRoots) {
+    let Some(class_ids) = item.entry.metadata.get("task.com_handler_ids").cloned() else {
+        return;
+    };
+    if class_ids.is_empty() {
+        return;
+    }
+    let mut resolved = 0usize;
+    let mut servers = Vec::new();
+    for (index, class_id) in class_ids
+        .split(',')
+        .filter(|class_id| !class_id.is_empty())
+        .enumerate()
+    {
+        let Some(server) = resolve_com_handler_server(class_id, &roots.env) else {
+            continue;
+        };
+        let lowercase = server.to_ascii_lowercase();
+        let role = if lowercase.ends_with(".exe") || lowercase.ends_with(".com") {
+            if item.entry.launch.executable.is_none() {
+                item.entry.launch.executable = Some(server.clone());
+            }
+            TargetRole::Executable
+        } else {
+            TargetRole::Module
+        };
+        item.entry
+            .launch
+            .add_target(server.clone(), role, format!("COM Handler #{}", index + 1));
+        resolved += 1;
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    item.entry
+        .metadata
+        .insert("task.com_handler_targets".into(), resolved.to_string());
+    if !servers.is_empty() {
+        item.entry.metadata.insert(
+            "task.com_handler_servers".into(),
+            sanitize_text(&servers.join(" ; ")),
+        );
+    }
 }
 
 fn walk_tasks(
@@ -924,6 +1062,7 @@ fn parse_task_xml(
     let mut script_host = false;
     let mut action_count = 0usize;
     let mut com_handlers = 0usize;
+    let mut com_handler_ids = Vec::new();
     let mut actions = root
         .children()
         .find(|child| child.is_element() && child.tag_name().name() == "Actions");
@@ -950,6 +1089,11 @@ fn parse_task_xml(
                         working.as_deref(),
                         Some(&display),
                     );
+                    let executable_directory = parsed
+                        .executable
+                        .as_deref()
+                        .and_then(|executable| Path::new(executable).parent())
+                        .map(Path::to_path_buf);
                     if launch.command_line.is_empty() {
                         launch.command_line = display.clone();
                     } else {
@@ -957,6 +1101,13 @@ fn parse_task_xml(
                         launch.command_line.push_str(&display);
                     }
                     for mut target in parsed.targets {
+                        if target.role == TargetRole::Module
+                            && !is_absolute_windows_path(&target.path)
+                            && let Some(directory) = &executable_directory
+                        {
+                            target.path =
+                                directory.join(&target.path).to_string_lossy().to_string();
+                        }
                         if target.reason == "启动命令" {
                             target.reason = format!("任务动作 #{action_count}");
                         }
@@ -996,14 +1147,21 @@ fn parse_task_xml(
                 "ComHandler" => {
                     action_count += 1;
                     com_handlers += 1;
+                    if let Some(class_id) = child_text(action, "ClassId")
+                        && let Some(class_id) = normalize_com_clsid(&class_id)
+                    {
+                        com_handler_ids.push(class_id);
+                    }
                 }
                 _ => {}
             }
         }
     }
-    let effective_name = registration
-        .and_then(|node| child_text(node, "URI"))
-        .unwrap_or_else(|| task_name.to_string());
+    let effective_name = normalize_task_name(
+        &registration
+            .and_then(|node| child_text(node, "URI"))
+            .unwrap_or_else(|| task_name.to_string()),
+    );
     let mut metadata = BTreeMap::new();
     metadata.insert("task.name".into(), effective_name.clone());
     metadata.insert("task.author".into(), author.clone());
@@ -1013,6 +1171,9 @@ fn parse_task_xml(
     metadata.insert("task.triggers".into(), trigger_count.to_string());
     metadata.insert("task.actions".into(), action_count.to_string());
     metadata.insert("task.com_handlers".into(), com_handlers.to_string());
+    if !com_handler_ids.is_empty() {
+        metadata.insert("task.com_handler_ids".into(), com_handler_ids.join(","));
+    }
     if !run_levels.is_empty() {
         metadata.insert("task.run_level".into(), run_levels.join(", "));
     }
@@ -1060,9 +1221,9 @@ fn parse_task_xml(
         // Already added while reading the action. Nothing to do here.
     }
     let description_text = if description.is_empty() {
-        format!("计划任务定义：{task_name}")
+        format!("计划任务定义：{effective_name}")
     } else {
-        format!("{description}（计划任务 {task_name}）")
+        format!("{description}（计划任务 {effective_name}）")
     };
     let mut item = CollectedEntry::new(StartupEntry {
         id: String::new(),
@@ -1267,6 +1428,50 @@ mod tests {
         let unknown = b"<?xml version=\"1.0\"?><Task>\xFF</Task>";
         let error = decode_task_xml_bytes(unknown).unwrap_err();
         assert!(error.contains("无法确定编码"));
+    }
+
+    #[test]
+    fn normalizes_task_names_and_resolves_relative_rundll32_modules() {
+        let xml = r#"<Task><Settings><Enabled>true</Enabled></Settings><Actions Context="Author"><Exec><Command>C:\Windows\System32\rundll32.exe</Command><Arguments>bfe.dll,EntryPoint</Arguments></Exec></Actions></Task>"#;
+        let item = parse_task_xml(
+            xml,
+            Path::new(r"C:\Windows\System32\Tasks\Microsoft\Windows\Demo"),
+            r"Microsoft\Windows\Demo",
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(item.entry.name, r"\Microsoft\Windows\Demo");
+        assert!(item.entry.launch.targets.iter().any(|target| {
+            target.role == TargetRole::Module
+                && target
+                    .path
+                    .eq_ignore_ascii_case(r"C:\Windows\System32\bfe.dll")
+        }));
+    }
+
+    #[test]
+    fn parses_com_handler_class_ids_and_normalizes_them() {
+        let xml = r#"<Task><Settings><Enabled>true</Enabled></Settings><Actions Context="Author"><ComHandler><ClassId>{900be39d-6be8-461a-bc4d-b0fa71f5ecb1}</ClassId></ComHandler></Actions></Task>"#;
+        let item = parse_task_xml(xml, Path::new("task.xml"), "Demo", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            item.entry.metadata["task.com_handler_ids"],
+            "{900BE39D-6BE8-461A-BC4D-B0FA71F5ECB1}"
+        );
+        assert_eq!(item.entry.metadata["task.com_handlers"], "1");
+        assert!(normalize_com_clsid("not-a-guid").is_none());
+    }
+
+    #[test]
+    fn resolves_registered_com_handler_server_when_present() {
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let Some(path) = resolve_com_handler_server("{900BE39D-6BE8-461A-BC4D-B0FA71F5ECB1}", &env)
+        else {
+            return;
+        };
+        assert!(path.to_ascii_lowercase().ends_with(r"\system32\wdi.dll"));
     }
 
     fn registry_entry(view: &str, name: &str, command: &str) -> CollectedEntry {
