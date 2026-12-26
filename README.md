@@ -51,7 +51,7 @@ Linux 桌面端需要可用的 X11/Wayland、图形驱动与常见桌面运行�
 | 奇怪的计划任务 | 展示隐藏、高权限、重复触发器、脚本宿主、编码命令和目标路径。只对事实组合给出线索；内置 Microsoft Windows 任务，以及位于 `\Microsoft\` 命名空间、Microsoft 作者、全部动作目标为有效 Microsoft 签名且位于 Microsoft 安装目录的隐藏更新任务，按基线处理。 |
 | Windows 根目录中的非系统可执行程序 | 只列出实际存在、角色为可执行程序且**直接位于 Windows 根目录**（`%SystemRoot%` 这一层，如 `C:\Windows\app.exe`）的非 Microsoft 系统签名目标。不包含 `System32`、`SysWOW64`、`WinSxS`、`Windows\Temp` 等子目录，也不把脚本、DLL/模块、命令、目录或缺失目标算进去。签名有效且签署者为 `Microsoft Corporation`、`Microsoft Windows`、`Microsoft Windows Publisher` 或 `Microsoft Windows Software Compatibility Publisher` 的系统基线（如 `C:\Windows\explorer.exe`）不列出；非 Microsoft 签名、未签名/无效/未知文件仍列出。桌面端和 CLI 均有筛选。 |
 
-Windows 采集：HKLM/HKCU 的 Run、RunOnce、策略 Run 及 32/64 位视图；同一位置、值名和展开命令仅在视图间重复时合并为一条，并把 `metadata.registry.view` 记为 `64,32`。另外采集启动文件夹（解析 `.lnk` 目标）、Winlogon Shell/Userinit/Taskman、自动启动的 Win32 服务及 `ServiceDll`，以及任务计划程序任务。普通用户无法列举 `System32\Tasks` 时，会回退到 `schtasks.exe /Query /XML` 枚举当前权限可见的任务，并保留“仍可能不完整”的说明；桌面端可通过原扫描按钮的 UAC 提权重试以读取更多任务。
+Windows 采集：HKLM/HKCU 的 Run、RunOnce、策略 Run 及 32/64 位视图；同一位置、值名和展开命令仅在视图间重复时合并为一条，并把 `metadata.registry.view` 记为 `64,32`。另外采集启动文件夹（解析 `.lnk` 目标）、Winlogon Shell/Userinit/Taskman、自动启动的 Win32 服务及 `ServiceDll`，以及任务计划程序任务。任务 XML 按字节读取，识别 UTF-8（含 BOM）、UTF-16LE/UTF-16BE（含 BOM 或无 BOM）以及 XML 声明中的常见编码（如 Windows-1252、GBK）；只有确实无法解码或 XML 损坏的文件才保留 `scheduled-tasks` 覆盖缺口。普通用户无法列举 `System32\Tasks` 时，会回退到 `schtasks.exe /Query /XML` 枚举当前权限可见的任务，并保留“仍可能不完整”的说明；桌面端可通过原扫描按钮的 UAC 提权重试以读取更多任务。
 
 Linux 采集：系统与当前用户的 systemd 服务、定时器、socket/path 激活单元（读取 wants/requires 链接和 drop-in），XDG 自启动项，系统/用户 crontab 与 cron.d，rc.local，SysV `S*.d` 启动链接。仅采用只读文件访问，不执行发现的命令。
 

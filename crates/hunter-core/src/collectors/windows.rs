@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use base64::Engine as _;
+use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
 use roxmltree::{Document, Node};
 use winreg::RegKey;
 use winreg::enums::{
@@ -585,7 +586,14 @@ fn collect_tasks(roots: &WindowsRoots) -> Collection {
     let mut existing_names: BTreeSet<String> = BTreeSet::new();
     for (path, relative) in files {
         checked += 1;
-        let text = match fs::read_to_string(&path) {
+        let bytes = match fs::read(&path) {
+            Ok(value) => value,
+            Err(error) => {
+                errors.push(format!("{}：{error}", path.display()));
+                continue;
+            }
+        };
+        let text = match decode_task_xml_bytes(&bytes) {
             Ok(value) => value,
             Err(error) => {
                 errors.push(format!("{}：{error}", path.display()));
@@ -633,6 +641,76 @@ fn collect_tasks(roots: &WindowsRoots) -> Collection {
         true,
     ));
     collection
+}
+
+fn decode_task_xml_bytes(bytes: &[u8]) -> Result<String, String> {
+    if let Some((encoding, bom_length)) = Encoding::for_bom(bytes) {
+        return decode_task_xml_as(encoding, &bytes[bom_length..]);
+    }
+    if let Some(encoding) = sniff_bomless_utf16(bytes) {
+        return decode_task_xml_as(encoding, bytes);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(text.to_string());
+    }
+    if let Some(encoding) = declared_xml_encoding(bytes) {
+        return decode_task_xml_as(encoding, bytes);
+    }
+    Err("任务 XML 既不是有效 UTF-8，也没有 BOM 或可识别的 encoding 声明，无法确定编码".into())
+}
+
+fn decode_task_xml_as(encoding: &'static Encoding, bytes: &[u8]) -> Result<String, String> {
+    encoding
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .map(|text| text.into_owned())
+        .ok_or_else(|| {
+            format!(
+                "任务 XML 声明或标记为 {} 编码，但包含无法解码的字节",
+                encoding.name()
+            )
+        })
+}
+
+fn sniff_bomless_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let sample_length = bytes.len().min(64);
+    let sample = &bytes[..sample_length];
+    let pairs = sample_length / 2;
+    let zero_even = sample.iter().step_by(2).filter(|byte| **byte == 0).count();
+    let zero_odd = sample
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|byte| **byte == 0)
+        .count();
+    if zero_odd * 3 >= pairs * 2 && zero_odd > zero_even {
+        Some(UTF_16LE)
+    } else if zero_even * 3 >= pairs * 2 && zero_even > zero_odd {
+        Some(UTF_16BE)
+    } else {
+        None
+    }
+}
+
+fn declared_xml_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
+    if !bytes.starts_with(b"<?xml") {
+        return None;
+    }
+    let declaration_end = bytes.windows(2).position(|pair| pair == b"?>")?;
+    let declaration = std::str::from_utf8(&bytes[..declaration_end]).ok()?;
+    let lower = declaration.to_ascii_lowercase();
+    let encoding_start = lower.find("encoding")? + "encoding".len();
+    let mut rest = declaration[encoding_start..].trim_start();
+    rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &rest[quote.len_utf8()..];
+    let label_end = rest.find(quote)?;
+    Encoding::for_label(rest[..label_end].trim().as_bytes())
 }
 
 fn collect_tasks_via_schtasks(
@@ -1091,12 +1169,104 @@ fn extract_encoded_payload(arguments: &[String]) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn encode_utf16(text: &str, little_endian: bool, with_bom: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if with_bom {
+            bytes.extend_from_slice(if little_endian {
+                &[0xFF, 0xFE]
+            } else {
+                &[0xFE, 0xFF]
+            });
+        }
+        for unit in text.encode_utf16() {
+            let pair = if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            };
+            bytes.extend_from_slice(&pair);
+        }
+        bytes
+    }
+
     #[test]
     fn parses_iso_durations() {
         assert_eq!(duration_minutes("PT5M"), Some(5.0));
         assert_eq!(duration_minutes("PT1H"), Some(60.0));
         assert_eq!(duration_minutes("P1D"), Some(1440.0));
         assert_eq!(duration_minutes("bad"), None);
+    }
+
+    #[test]
+    fn decodes_task_xml_from_utf8_and_utf16_files() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Author>微软示例</Author><Description>任务编码测试</Description></RegistrationInfo>
+  <Settings><Enabled>false</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>C:\Windows\System32\cmd.exe</Command><Arguments>/c echo 你好</Arguments></Exec></Actions>
+</Task>"#;
+        assert_eq!(
+            decode_task_xml_bytes(xml.as_bytes()).unwrap(),
+            xml,
+            "plain UTF-8"
+        );
+
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(xml.as_bytes());
+        assert_eq!(decode_task_xml_bytes(&utf8_bom).unwrap(), xml, "UTF-8 BOM");
+
+        for little_endian in [true, false] {
+            for with_bom in [true, false] {
+                let bytes = encode_utf16(xml, little_endian, with_bom);
+                let decoded = decode_task_xml_bytes(&bytes).unwrap();
+                assert_eq!(
+                    decoded,
+                    xml,
+                    "UTF-16 {} with_bom={with_bom}",
+                    if little_endian { "LE" } else { "BE" }
+                );
+                let parsed = parse_task_xml(&decoded, Path::new("encoded-task.xml"), "Demo", &[])
+                    .expect("UTF-16 task XML should parse");
+                assert!(
+                    parsed.is_none(),
+                    "disabled UTF-16 task must not become a startup item"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_legacy_xml_declared_encodings_and_rejects_unknown_bytes() {
+        let windows_1252_xml = r#"<?xml version="1.0" encoding="windows-1252"?><Task><RegistrationInfo><Description>café</Description></RegistrationInfo><Settings><Enabled>false</Enabled></Settings><Actions/></Task>"#;
+        let (encoded, _, had_errors) = encoding_rs::WINDOWS_1252.encode(windows_1252_xml);
+        assert!(!had_errors);
+        assert!(std::str::from_utf8(&encoded).is_err());
+        let decoded = decode_task_xml_bytes(&encoded).unwrap();
+        assert_eq!(decoded, windows_1252_xml);
+        assert!(
+            parse_task_xml(&decoded, Path::new("legacy.xml"), "Demo", &[])
+                .unwrap()
+                .is_none()
+        );
+
+        let gbk_xml = r#"<?xml version="1.0" encoding="GBK"?><Task><RegistrationInfo><Description>中文任务</Description></RegistrationInfo><Settings><Enabled>false</Enabled></Settings><Actions/></Task>"#;
+        let (encoded, _, had_errors) = encoding_rs::GBK.encode(gbk_xml);
+        assert!(!had_errors);
+        let decoded = decode_task_xml_bytes(&encoded).unwrap();
+        assert_eq!(decoded, gbk_xml);
+        assert!(
+            parse_task_xml(&decoded, Path::new("gbk.xml"), "Demo", &[])
+                .unwrap()
+                .is_none()
+        );
+
+        let odd_utf16 = [0xFF, 0xFE, 0x41];
+        let error = decode_task_xml_bytes(&odd_utf16).unwrap_err();
+        assert!(error.contains("UTF-16LE") && error.contains("无法解码"));
+
+        let unknown = b"<?xml version=\"1.0\"?><Task>\xFF</Task>";
+        let error = decode_task_xml_bytes(unknown).unwrap_err();
+        assert!(error.contains("无法确定编码"));
     }
 
     fn registry_entry(view: &str, name: &str, command: &str) -> CollectedEntry {

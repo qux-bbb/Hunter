@@ -94,6 +94,7 @@
 - Windows 的 `C:\Users\<用户>\AppData`、`ProgramData`、`Program Files\WindowsApps` 等目录常由系统或安装器设置为隐藏，是普通应用数据/安装位置，不表示启动目标隐藏或异常。指向其中的可见启动目标不会命中 `path.hidden`；目录隐藏完全不参与规则。目标文件自身隐藏时，只有位于上述内置/自定义排除范围才降级为 `path.hidden_excluded`。
 - Linux 的点前缀是配置惯例；目标位于 `~/.config/autostart`、`~/.local/share` 等目录不会被当成隐藏目标。规则不检查祖先目录，只检查目标文件名是否以 `.` 开头。
 - 扫描前无法读取的来源不会产生条目，但会进入 `coverage`，状态为 `partial` 或 `unavailable`。桌面端横幅、CLI 覆盖表和退出码 `3` 都使用这些缺口。
+- 任务定义以字节读取并识别 UTF-8、UTF-16LE/UTF-16BE 及 XML 声明中的常见编码；任务 XML 损坏或编码确实无法识别时仍进入 `scheduled-tasks` 覆盖缺口，不会当作空任务或正常任务略过。
 - 不存在的目标只产生 `path.missing`，不等于劫持。
 - 已禁用计划任务不作为启动项。
 - 系统目录中的 DLL 同目录导入为正常布局，不产生噪声线索。

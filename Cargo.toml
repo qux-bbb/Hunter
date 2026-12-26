@@ -39,6 +39,7 @@ winreg = "0.55"
 libc = "0.2"
 roxmltree = "0.20"
 base64 = "0.22"
+encoding_rs = "0.8"
 lnk = "0.7"
 gpui-kit = "=1.0.0"
 
