@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::*;
 use hunter_ai::{Advice, ContextPack, ContextSelection, Privacy, ProviderConfig};
@@ -337,6 +338,9 @@ impl HunterApp {
     }
 
     fn on_rescan(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.scan_state, ScanState::Scanning) {
+            return;
+        }
         match elevation::prepare_scan() {
             ScanRequest::RunHere => self.request_scan(cx),
             ScanRequest::Relaunched => cx.quit(),
@@ -677,6 +681,9 @@ impl Render for HunterApp {
             .text_sm()
             .child(self.render_header(cx, p));
 
+        if matches!(self.scan_state, ScanState::Scanning) {
+            root = root.child(self.render_scanning_banner(p));
+        }
         if let Some(report) = &self.report {
             root = root.child(self.render_stats(report, p));
         }
@@ -711,6 +718,37 @@ impl Render for HunterApp {
 }
 
 impl HunterApp {
+    fn render_scanning_banner(&self, p: Palette) -> impl IntoElement {
+        div()
+            .id("scan-progress")
+            .test_support()
+            .w_full()
+            .px_5()
+            .py_2()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(p.accent_soft)
+            .border_b_1()
+            .border_color(p.border)
+            .child(Spinner::new().color(p.accent.into()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("正在扫描本机启动项…"),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(
+                        "正在读取启动配置、计划任务和引用文件；可点击右上角「取消扫描」停止。",
+                    )),
+            )
+    }
+
     fn render_header(&self, cx: &mut Context<Self>, p: Palette) -> Div {
         let scanning = matches!(self.scan_state, ScanState::Scanning);
         let mut identity = div()
@@ -744,13 +782,6 @@ impl HunterApp {
             .child(img(embedded_icon()).size(px(58.)).flex_none())
             .child(identity);
         let mut actions = div().flex().items_center().gap_2();
-        if scanning {
-            actions = actions.child(
-                Button::new("cancel-scan")
-                    .label("取消扫描")
-                    .on_click(cx.listener(Self::on_cancel_scan)),
-            );
-        }
         #[cfg(windows)]
         {
             actions = actions.child(
@@ -762,21 +793,31 @@ impl HunterApp {
                     .child(SCAN_ADMIN_HINT),
             );
         }
+        actions = actions.child(
+            Button::new(if self.report.is_some() {
+                "rescan"
+            } else {
+                "start-scan"
+            })
+            .primary()
+            .loading(scanning)
+            .label(if scanning {
+                "扫描中…"
+            } else if self.report.is_some() {
+                "重新扫描"
+            } else {
+                "开始扫描"
+            })
+            .on_click(cx.listener(Self::on_rescan)),
+        );
+        if scanning {
+            actions = actions.child(
+                Button::new("cancel-scan")
+                    .label("取消扫描")
+                    .on_click(cx.listener(Self::on_cancel_scan)),
+            );
+        }
         actions = actions
-            .child(
-                Button::new(if self.report.is_some() {
-                    "rescan"
-                } else {
-                    "start-scan"
-                })
-                .primary()
-                .label(if self.report.is_some() {
-                    "重新扫描"
-                } else {
-                    "开始扫描"
-                })
-                .on_click(cx.listener(Self::on_rescan)),
-            )
             .child(
                 Button::new("open-report")
                     .ghost()
