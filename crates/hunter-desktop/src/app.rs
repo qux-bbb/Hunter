@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -211,6 +212,7 @@ pub struct HunterApp {
     search: Entity<InputState>,
     import_path: Entity<InputState>,
     export_dir: Entity<InputState>,
+    last_export_dir: Option<PathBuf>,
     show_import: bool,
     ai_open: bool,
     endpoint_input: Entity<InputState>,
@@ -258,6 +260,7 @@ impl HunterApp {
                             .to_string(),
                     )
             }),
+            last_export_dir: None,
             show_import: false,
             ai_open: false,
             endpoint_input: cx.new(|cx| {
@@ -470,39 +473,70 @@ impl HunterApp {
     }
 
     fn on_export(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(report) = &self.report else {
-            self.message = "没有可导出的报告。请先扫描或打开报告。".into();
-            cx.notify();
-            return;
-        };
-        let directory = self.export_dir.read(cx).value().to_string();
-        let directory = PathBuf::from(directory.trim());
-        if directory.as_os_str().is_empty() {
+        let directory = self.export_dir.read(cx).value().trim().to_string();
+        if directory.is_empty() {
             self.message = "请填写导出目录。".into();
             cx.notify();
             return;
         }
-        let json_path = directory.join("hunter-report.json");
-        let md_path = directory.join("hunter-report.md");
-        let result = fs::create_dir_all(&directory)
-            .map_err(|error| format!("无法创建导出目录：{error}"))
-            .and_then(|_| {
-                let json = serde_json::to_string_pretty(report)
-                    .map_err(|error| format!("无法序列化报告：{error}"))?;
-                fs::write(&json_path, json)
-                    .map_err(|error| format!("无法写入 {}：{error}", json_path.display()))?;
-                fs::write(&md_path, report_markdown(report))
-                    .map_err(|error| format!("无法写入 {}：{error}", md_path.display()))?;
-                Ok(())
-            });
-        self.message = match result {
-            Ok(()) => format!(
-                "报告已导出：{} 和 {}。JSON 含本机路径与命令，请按敏感信息保管。",
-                json_path.display(),
-                md_path.display()
-            ),
+        let _ = self.export_report_to(Path::new(&directory), cx);
+    }
+
+    pub fn export_report_to(
+        &mut self,
+        directory: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, String> {
+        let result = (|| -> Result<PathBuf, String> {
+            let Some(report) = &self.report else {
+                return Err("没有可导出的报告。请先扫描或打开报告。".into());
+            };
+            let directory = std::path::absolute(directory)
+                .map_err(|error| format!("无法确定导出目录：{error}"))?;
+            fs::create_dir_all(&directory).map_err(|error| format!("无法创建导出目录：{error}"))?;
+            let json_path = directory.join("hunter-report.json");
+            let md_path = directory.join("hunter-report.md");
+            let json = serde_json::to_string_pretty(report)
+                .map_err(|error| format!("无法序列化报告：{error}"))?;
+            fs::write(&json_path, json)
+                .map_err(|error| format!("无法写入 {}：{error}", json_path.display()))?;
+            fs::write(&md_path, report_markdown(report))
+                .map_err(|error| format!("无法写入 {}：{error}", md_path.display()))?;
+            Ok(directory)
+        })();
+        match result {
+            Ok(directory) => {
+                self.last_export_dir = Some(directory.clone());
+                self.message = format!(
+                    "报告已导出到 {}。可点击「打开文件夹」直接定位；JSON 含本机路径与命令，请按敏感信息保管。",
+                    directory.display()
+                );
+                cx.notify();
+                Ok(directory)
+            }
+            Err(error) => {
+                self.message = error.clone();
+                cx.notify();
+                Err(error)
+            }
+        }
+    }
+
+    fn on_open_export_folder(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(directory) = self.last_export_dir.as_ref() else {
+            self.message = "还没有可打开的导出文件夹。请先导出报告。".into();
+            cx.notify();
+            return;
+        };
+        self.message = match open_directory(directory) {
+            Ok(()) => format!("已打开导出文件夹：{}", directory.display()),
             Err(error) => error,
         };
+        cx.notify();
+    }
+
+    fn on_dismiss_export_bar(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.last_export_dir = None;
         cx.notify();
     }
 
@@ -716,6 +750,9 @@ impl Render for HunterApp {
         if matches!(self.scan_state, ScanState::Scanning) {
             root = root.child(self.render_scanning_banner(p));
         }
+        if let Some(directory) = &self.last_export_dir {
+            root = root.child(self.render_export_bar(directory, cx, p));
+        }
         if let Some(report) = &self.report {
             root = root.child(self.render_stats(report, p));
         }
@@ -750,6 +787,48 @@ impl Render for HunterApp {
 }
 
 impl HunterApp {
+    fn render_export_bar(&self, directory: &Path, cx: &mut Context<Self>, p: Palette) -> Div {
+        div()
+            .mx_5()
+            .mb_2()
+            .p_3()
+            .rounded_lg()
+            .bg(p.panel_alt)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .flex_none()
+                    .child("最近导出"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(p.text)
+                    .truncate()
+                    .child(SharedString::from(directory.display().to_string())),
+            )
+            .child(
+                Button::new("open-export-folder")
+                    .primary()
+                    .label("打开文件夹")
+                    .on_click(cx.listener(Self::on_open_export_folder)),
+            )
+            .child(
+                Button::new("dismiss-export-bar")
+                    .ghost()
+                    .label("关闭")
+                    .on_click(cx.listener(Self::on_dismiss_export_bar)),
+            )
+    }
+
     fn render_scanning_banner(&self, p: Palette) -> impl IntoElement {
         div()
             .id("scan-progress")
@@ -1816,6 +1895,24 @@ fn labelled_list(title: &str, items: &[String], p: Palette, id_prefix: &str) -> 
                 )),
         )
         .child(list)
+}
+
+fn open_directory(directory: &Path) -> Result<(), String> {
+    if !directory.is_dir() {
+        return Err(format!("导出文件夹已不存在：{}", directory.display()));
+    }
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    Command::new(program)
+        .arg(directory)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开导出文件夹 {}：{error}", directory.display()))
 }
 
 pub fn run(initial_report: Option<ScanReport>, auto_scan: bool) {

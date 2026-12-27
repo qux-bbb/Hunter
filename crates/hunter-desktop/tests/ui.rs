@@ -199,6 +199,46 @@ fn detail_text_can_be_selected_and_copied_with_ctrl_c() {
 }
 
 #[test]
+fn export_writes_reports_and_shows_an_open_folder_action() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window(&mut cx, fixture_report());
+    let directory = std::env::temp_dir().join(format!(
+        "hunter-ui-export-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    cx.update_window(handle.into(), |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.export_report_to(&directory, cx).unwrap();
+        });
+        window.render_frame(cx);
+        assert!(window.find("open-export-folder").visible());
+        assert!(window.find("dismiss-export-bar").visible());
+        assert!(
+            window
+                .try_find("open-export-folder")
+                .is_some_and(|snapshot| snapshot.visible())
+        );
+
+        window.click("dismiss-export-bar", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("open-export-folder").is_none());
+    })
+    .unwrap();
+
+    let json = std::fs::read_to_string(directory.join("hunter-report.json")).unwrap();
+    let report: ScanReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(report.summary.entries, 2);
+    assert!(directory.join("hunter-report.md").is_file());
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
 fn filters_select_rows_and_survive_empty_categories() {
     let mut cx = test_context();
     cx.update(gpui_kit::init);
