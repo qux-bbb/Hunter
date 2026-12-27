@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme as _;
@@ -1262,7 +1263,12 @@ impl HunterApp {
                 .flex_col()
                 .gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("原始配置"))
-                .child(kv("来源位置", &detail.origin, p))
+                .child(kv(
+                    "来源位置",
+                    &detail.origin,
+                    p,
+                    Some(&format!("copy-detail-{}-origin", detail.id)),
+                ))
                 .child(kv(
                     "启动命令",
                     if detail.command.is_empty() {
@@ -1271,12 +1277,20 @@ impl HunterApp {
                         &detail.command
                     },
                     p,
+                    (!detail.command.is_empty())
+                        .then(|| format!("copy-detail-{}-command", detail.id))
+                        .as_deref(),
                 )),
         );
         if !detail.metadata.is_empty() {
             let mut meta = div().mt_2().flex().flex_col().gap_1();
             for (key, value) in &detail.metadata {
-                meta = meta.child(kv(key, value, p));
+                meta = meta.child(kv(
+                    key,
+                    value,
+                    p,
+                    Some(&format!("copy-detail-{}-meta-{key}", detail.id)),
+                ));
             }
             panel = panel.child(
                 div()
@@ -1600,8 +1614,8 @@ impl HunterApp {
     }
 }
 
-fn kv(key: &str, value: &str, p: Palette) -> Div {
-    div()
+fn kv(key: &str, value: &str, p: Palette, copy_id: Option<&str>) -> Div {
+    let mut row = div()
         .flex()
         .items_start()
         .gap_2()
@@ -1613,7 +1627,16 @@ fn kv(key: &str, value: &str, p: Palette) -> Div {
                 .text_color(p.muted)
                 .child(clean(key)),
         )
-        .child(div().flex_1().min_w(px(0.)).child(clean(value)))
+        .child(div().flex_1().min_w(px(0.)).child(clean(value)));
+    if let Some(copy_id) = copy_id {
+        row = row.child(
+            Clipboard::new(SharedString::from(copy_id.to_string()))
+                .value(sanitize_text(value))
+                .tooltip("复制")
+                .accessibility_label(SharedString::from(format!("复制 {key}"))),
+        );
+    }
+    row
 }
 
 fn section_title(text: &str, _p: Palette) -> Div {

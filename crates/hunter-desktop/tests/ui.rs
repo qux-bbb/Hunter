@@ -128,6 +128,50 @@ fn opening_without_report_does_not_scan_automatically() {
 }
 
 #[test]
+fn detail_raw_fields_expose_working_copy_controls() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let mut report = fixture_report();
+    let metadata_value = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    report.entries[0]
+        .metadata
+        .insert("registry.key".into(), metadata_value.into());
+    let origin = report.entries[0].origin.clone();
+    let command = report.entries[0].launch.command_line.clone();
+    let (handle, _) = open_root_window(&mut cx, report);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("copy-detail-E0001-origin").visible());
+        window.click("copy-detail-E0001-origin", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(origin.as_str())
+        );
+
+        assert!(window.find("copy-detail-E0001-command").visible());
+        window.click("copy-detail-E0001-command", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(command.as_str())
+        );
+
+        assert!(window.find("copy-detail-E0001-meta-registry.key").visible());
+        window.click("copy-detail-E0001-meta-registry.key", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(metadata_value)
+        );
+    })
+    .unwrap();
+}
+
+#[test]
 fn filters_select_rows_and_survive_empty_categories() {
     let mut cx = test_context();
     cx.update(gpui_kit::init);
