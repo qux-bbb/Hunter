@@ -32,7 +32,7 @@ use crate::probe::{SignatureInspection, SignatureState};
 /// signed software payload as its startup target.
 pub fn verify_offline_with_signer(path: &Path) -> SignatureInspection {
     let embedded = verify_embedded_offline(path);
-    if embedded.state == SignatureState::Unsigned
+    if embedded.state != SignatureState::Valid
         && let Some(catalog) = verify_catalog_offline(path)
     {
         return catalog;
@@ -140,14 +140,56 @@ fn verify_catalog_offline(path: &Path) -> Option<SignatureInspection> {
         .ok()?;
     }
     hash.truncate(hash_length as usize);
-    let catalog = unsafe { CryptCATAdminEnumCatalogFromHash(admin.0, &hash, None, None) };
-    if catalog == 0 {
-        return None;
+    let member_tag = catalog_member_tag(&hash);
+    let mut previous: isize = 0;
+    let mut saw_catalog = false;
+    let mut attempts = 0usize;
+    while attempts < 128 {
+        let mut previous_arg = previous;
+        let catalog = unsafe {
+            CryptCATAdminEnumCatalogFromHash(admin.0, &hash, None, Some(&mut previous_arg))
+        };
+        if catalog == 0 {
+            if previous_arg != 0 {
+                let _ = unsafe { CryptCATAdminReleaseCatalogContext(admin.0, previous_arg, 0) };
+            }
+            previous = 0;
+            break;
+        }
+        previous = catalog;
+        saw_catalog = true;
+        attempts += 1;
+        if let Some(inspection) = verify_catalog_context(
+            admin.0,
+            catalog,
+            file_handle,
+            &file_wide,
+            &member_tag,
+            &mut hash,
+        ) && inspection.state == SignatureState::Valid
+        {
+            let _ = unsafe { CryptCATAdminReleaseCatalogContext(admin.0, previous, 0) };
+            return Some(inspection);
+        }
     }
-    let _catalog = CatalogContext {
-        admin: admin.0,
-        context: catalog,
-    };
+    if previous != 0 {
+        let _ = unsafe { CryptCATAdminReleaseCatalogContext(admin.0, previous, 0) };
+    }
+    saw_catalog.then_some(SignatureInspection {
+        state: SignatureState::Invalid,
+        signer: None,
+        signer_cert_sha256: None,
+    })
+}
+
+fn verify_catalog_context(
+    admin: isize,
+    catalog: isize,
+    file_handle: HANDLE,
+    file_wide: &[u16],
+    member_tag: &[u16],
+    hash: &mut [u8],
+) -> Option<SignatureInspection> {
     let mut catalog_info = CATALOG_INFO {
         cbStruct: size_of::<CATALOG_INFO>() as u32,
         ..Default::default()
@@ -155,7 +197,6 @@ fn verify_catalog_offline(path: &Path) -> Option<SignatureInspection> {
     unsafe {
         CryptCATCatalogInfoFromContext(catalog, &mut catalog_info, 0).ok()?;
     }
-    let member_tag = catalog_member_tag(&hash);
     let mut catalog_data = WINTRUST_CATALOG_INFO {
         cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
         dwCatalogVersion: 0,
@@ -166,7 +207,7 @@ fn verify_catalog_offline(path: &Path) -> Option<SignatureInspection> {
         pbCalculatedFileHash: hash.as_mut_ptr(),
         cbCalculatedFileHash: hash.len() as u32,
         pcCatalogContext: std::ptr::null_mut(),
-        hCatAdmin: admin.0,
+        hCatAdmin: admin,
     };
     let mut data = WINTRUST_DATA {
         cbStruct: size_of::<WINTRUST_DATA>() as u32,
@@ -232,17 +273,6 @@ struct CatalogAdmin(isize);
 impl Drop for CatalogAdmin {
     fn drop(&mut self) {
         let _ = unsafe { CryptCATAdminReleaseContext(self.0, 0) };
-    }
-}
-
-struct CatalogContext {
-    admin: isize,
-    context: isize,
-}
-
-impl Drop for CatalogContext {
-    fn drop(&mut self) {
-        let _ = unsafe { CryptCATAdminReleaseCatalogContext(self.admin, self.context, 0) };
     }
 }
 

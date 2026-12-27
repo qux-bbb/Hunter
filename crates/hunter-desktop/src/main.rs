@@ -13,10 +13,13 @@ fn main() {
     let auto_scan = args
         .iter()
         .any(|arg| arg == hunter_desktop::ELEVATED_SCAN_ARG);
-    let report_arg = args.iter().find(|arg| !arg.starts_with("--"));
-    let initial = report_arg.and_then(|path| {
+    let report_arg = args
+        .iter()
+        .find(|arg| !arg.starts_with("--"))
+        .map(std::path::PathBuf::from);
+    let initial = report_arg.as_ref().and_then(|path| {
         match fs::read_to_string(path)
-            .map_err(|error| format!("无法读取 {path}：{error}"))
+            .map_err(|error| format!("无法读取 {}：{error}", path.display()))
             .and_then(|text| {
                 serde_json::from_str::<hunter_core::ScanReport>(&text)
                     .map_err(|error| format!("不是有效的 Hunter 报告：{error}"))
@@ -28,5 +31,5 @@ fn main() {
             }
         }
     });
-    hunter_desktop::run(initial, auto_scan);
+    hunter_desktop::run(initial, report_arg, auto_scan);
 }

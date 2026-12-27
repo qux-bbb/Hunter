@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::pe::{self, PeImports};
-use crate::util::contains_path;
+use crate::util::{contains_path, normalized_for_compare};
 
 #[derive(Debug, Clone)]
 pub struct PathObservation {
@@ -274,6 +275,57 @@ pub fn normalize_watch_names(raw: &[String]) -> Vec<String> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemProbe;
 
+thread_local! {
+    static SCAN_PE_CACHE: RefCell<HashMap<String, Result<Option<PeImports>, String>>> =
+        RefCell::new(HashMap::new());
+    static SCAN_SIGNATURE_CACHE: RefCell<HashMap<String, SignatureInspection>> =
+        RefCell::new(HashMap::new());
+    static SCAN_DIRECTORY_CACHE: RefCell<HashMap<String, Option<BTreeMap<String, PathBuf>>>> =
+        RefCell::new(HashMap::new());
+}
+
+pub(crate) fn clear_scan_caches() {
+    SCAN_PE_CACHE.with(|cache| cache.borrow_mut().clear());
+    SCAN_SIGNATURE_CACHE.with(|cache| cache.borrow_mut().clear());
+    SCAN_DIRECTORY_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn cached_read_pe_imports(path: &Path) -> Result<Option<PeImports>, String> {
+    let key = normalized_for_compare(path);
+    if let Some(result) = SCAN_PE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return result;
+    }
+    let result = pe::read_pe_imports(path);
+    SCAN_PE_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, result.clone());
+    });
+    result
+}
+
+fn cached_directory_files(parent: &Path) -> Option<BTreeMap<String, PathBuf>> {
+    let key = normalized_for_compare(parent);
+    if let Some(cached) = SCAN_DIRECTORY_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let files = fs::read_dir(parent).ok().map(|entries| {
+        let mut files = BTreeMap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                files.insert(
+                    entry.file_name().to_string_lossy().to_ascii_lowercase(),
+                    path,
+                );
+            }
+        }
+        files
+    });
+    SCAN_DIRECTORY_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, files.clone());
+    });
+    files
+}
+
 impl Probe for SystemProbe {
     fn observe_path(&self, path: &Path, env: &EnvironmentInfo) -> PathObservation {
         let raw_text = path.to_string_lossy().to_string();
@@ -397,7 +449,7 @@ impl Probe for SystemProbe {
     }
 
     fn inspect_pe(&self, path: &Path, watch: &[String]) -> PeInspection {
-        let parsed = match pe::read_pe_imports(path) {
+        let parsed = match cached_read_pe_imports(path) {
             Ok(Some(value)) => value,
             Ok(None) => return PeInspection::NotPe,
             Err(message) => return PeInspection::Error(message),
@@ -411,36 +463,24 @@ impl Probe for SystemProbe {
                 candidates,
             });
         };
-        let Ok(entries) = fs::read_dir(parent) else {
+        let Some(sibling_files) = cached_directory_files(parent) else {
             return PeInspection::Parsed(PeObservation {
                 imports: parsed,
                 candidates,
             });
         };
-        let mut sibling_files: BTreeMap<String, PathBuf> = BTreeMap::new();
-        for entry in entries.flatten() {
-            let candidate_path = entry.path();
-            if candidate_path == path {
-                continue;
-            }
-            if let Ok(metadata) = fs::metadata(&candidate_path)
-                && metadata.is_file()
-            {
-                sibling_files.insert(
-                    entry.file_name().to_string_lossy().to_ascii_lowercase(),
-                    candidate_path,
-                );
-            }
-        }
         let mut selected: BTreeMap<String, (PathBuf, bool, bool)> = BTreeMap::new();
         for name in &watch {
-            if let Some(file) = sibling_files.get(name) {
+            if let Some(file) = sibling_files.get(name)
+                && file.as_path() != path
+            {
                 selected.insert(name.clone(), (file.clone(), false, true));
             }
         }
         for name in &imported {
             if name.ends_with(".dll")
                 && let Some(file) = sibling_files.get(name)
+                && file.as_path() != path
             {
                 let entry = selected
                     .entry(name.clone())
@@ -453,7 +493,7 @@ impl Probe for SystemProbe {
             let is_dll = fs::metadata(&file)
                 .map(|meta| meta.len() <= 128 * 1024 * 1024)
                 .unwrap_or(false)
-                && pe::read_pe_imports(&file).ok().flatten().is_some();
+                && cached_read_pe_imports(&file).ok().flatten().is_some();
             if !is_dll {
                 continue;
             }
@@ -496,7 +536,15 @@ fn signature_inspection_of(_path: &Path) -> SignatureInspection {
 
 #[cfg(windows)]
 fn signature_inspection_of(path: &Path) -> SignatureInspection {
-    crate::winverify::verify_offline_with_signer(path)
+    let key = normalized_for_compare(path);
+    if let Some(signature) = SCAN_SIGNATURE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return signature;
+    }
+    let signature = crate::winverify::verify_offline_with_signer(path);
+    SCAN_SIGNATURE_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, signature.clone());
+    });
+    signature
 }
 
 #[cfg(unix)]

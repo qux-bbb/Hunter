@@ -16,7 +16,7 @@ crates/
 
 1. **采集**：平台适配器只描述已注册的启动项，返回 `StartupEntry`、采集器事实（例如 `task.hidden`）和 `Coverage`。
 2. **编号**：`scan_with` 统一赋予 `E0001`、`F0001` 编号，使事实和线索可以互相引用。
-3. **分析**：对每个启动目标做路径事实探测，静态读取 PE 导入表、同目录 DLL、离线签名和目录可写性。
+3. **分析**：对每个启动目标做路径事实探测，静态读取 PE 导入表、同目录 DLL、离线签名和目录可写性。单次扫描内按规范化路径缓存路径探测、PE 解析和签名结果，并按父目录缓存同目录文件列表；同目录 DLL 候选的 PE 和签名检查也会复用缓存。
 4. **规则**：`rules::evaluate` 只根据事实组合产生带规则 ID 的 `Finding`；规则集版本随报告保存。
 5. **呈现**：CLI 输出表格/JSON/Markdown；桌面端用纯函数视图模型得到筛选后的行和详情；AI 上下文由 `hunter-ai` 单独构造。
 
@@ -28,7 +28,7 @@ crates/
 - PE 解析器只读字节并检查边界，不把文件映射为模块。任务 XML 先按 BOM、无 BOM 的 UTF-16 特征或 XML 编码声明解码（UTF-8/UTF-16/常见声明编码），再交给不解析外部实体的 `roxmltree`；无法解码时保留覆盖缺口。任务名统一为带前导反斜杠的路径，并记录真实来源；`rundll32`/`regsvr32` 的相对模块参数按宿主目录解析；COM Handler 的 `ClassId` 只读查询 `HKCR\CLSID\...\InprocServer32`/`LocalServer32`，解析出的组件作为动作目标接受常规 PE 与签名检查。
 - 权限检查只用属性读取和目录枚举；不修改 ACL、不写权限探针、不静默提权。Windows 桌面端扫描本机需要管理员权限；仅在用户点击原扫描按钮且当前非管理员时，通过系统 UAC 请求启动一个只读扫描实例；取消或失败不扫描。CLI 不自动请求提权。
 - 唯一主动调用系统工具的回退是 Windows 任务枚举中的固定参数 `schtasks.exe /Query /XML`，带 `CREATE_NO_WINDOW`，不执行任务内容。
-- WinVerifyTrust 使用 `WTD_CACHE_ONLY_URL_RETRIEVAL`、`WTD_REVOCATION_CHECK_NONE`、`WTD_REVOKE_NONE`，不在扫描时访问网络。嵌入签名缺失时，只读查询系统 Catalog 并再次用 WinVerifyTrust 验证；Catalog 签名的 Windows 组件可得到有效 Microsoft 签名。无法判定的结果为未知；只有明确的无效/未签名才输入 DLL 规则。
+- WinVerifyTrust 使用 `WTD_CACHE_ONLY_URL_RETRIEVAL`、`WTD_REVOCATION_CHECK_NONE`、`WTD_REVOKE_NONE`，不在扫描时访问网络。嵌入签名缺失或无效时，只读查询系统 Catalog 并再次用 WinVerifyTrust 验证；同一文件命中多个 Catalog 时逐个尝试直到找到有效签名。Catalog 签名的 Windows 组件可得到有效 Microsoft 签名。无法判定的结果为未知；只有明确的无效/未签名才输入 DLL 规则。
 - 来自系统的文本在终端、Markdown 和 GUI 中均经过控制字符清理，避免终端转义注入。
 
 ## 桌面端

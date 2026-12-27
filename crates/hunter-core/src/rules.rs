@@ -8,7 +8,7 @@ use crate::model::{Fact, Finding, ScanReport, Severity, StartupEntry};
 use crate::probe::is_microsoft_publisher_name;
 use crate::util::normalized_for_compare;
 
-pub const RULESET_VERSION: &str = "2026.12.9";
+pub const RULESET_VERSION: &str = "2026.12.10";
 pub const RULE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize)]

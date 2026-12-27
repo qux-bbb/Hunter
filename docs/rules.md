@@ -1,6 +1,6 @@
 # 规则与事实
 
-规则集版本：`2026.12.9`，规则实现版本：`1`。优先级 `high / medium / low / info` 表示人工核对顺序，不是恶意概率。
+规则集版本：`2026.12.10`，规则实现版本：`1`。优先级 `high / medium / low / info` 表示人工核对顺序，不是恶意概率。
 
 | 规则 | 默认优先级 | 触发事实 | 关键限制 |
 |---|---|---|---|
@@ -35,7 +35,7 @@
    - **关注名单**：内置名单来自公开银狐/游蛇报告的侧加载 DLL 名称（见 [内置名单](dll-watchlist.md)）；`--watch-dll` 追加用户名称。只要同目录实际存在同名 PE 即命中 `HUNTER-DLL-002`，不要求出现在导入表；被导入且也命中内置名单时只保留 `HUNTER-DLL-002`，不重复报 `HUNTER-DLL-001`。
 5. 内置与自定义关注名称均必须是纯文件名，大小写不敏感并去重；路径分隔符、通配符、NUL 和过长输入被忽略。`hunter-cli watchlist` 可查看完整名单。
 6. Windows 目录树抑制：如果启动目标自身位于 Windows 目录树（含 `System32`、`WinSxS` 等子目录），只保留用户显式 `--watch-dll` 名称对应的候选；内置名单不覆盖该抑制，避免系统目录正常 DLL 噪声。这与下面的 Windows 根目录清单是两套独立判定。
-7. 签名检查是离线 Authenticode 文件验证：先检查嵌入签名，未签名时再尝试系统目录签名（Catalog）；`valid`、`unsigned`、`invalid`、`unknown`。`invalid` 可能包括证书过期、显式不信任或离线无法验证等情况，不要把它等同于“文件被篡改”。签名有效时同时提取主要签署者显示名（`signer`）和叶子签名证书的 SHA-256 指纹（`signer_cert_sha256`）；`pe.signature` 的 `data` 另记录 `microsoft_install_location` 供任务基线判断，`dll.sibling` 的 `data` 记录签署者与指纹供审计。
+7. 签名检查是离线 Authenticode 文件验证：先检查嵌入签名，缺失或无效时再尝试系统目录签名（Catalog）；同一文件命中多个 Catalog 时逐个验证，任一有效即可。状态为 `valid`、`unsigned`、`invalid`、`unknown`。`invalid` 可能包括证书过期、显式不信任或离线无法验证等情况，不要把它等同于“文件被篡改”。签名有效时同时提取主要签署者显示名（`signer`）和叶子签名证书的 SHA-256 指纹（`signer_cert_sha256`）；`pe.signature` 的 `data` 另记录 `microsoft_install_location` 供任务基线判断，`dll.sibling` 的 `data` 记录签署者与指纹供审计。
 8. 同签名省略：对当前启动目标与每个候选 DLL，只有双方都 `valid` 时才比较签署者身份。叶子证书 SHA-256 相同，或签署者显示名规范化后相同（忽略大小写、连续空白和名称末尾句点），即视为签名一致，直接跳过该候选：不生成 `dll.sibling` 事实、不进入 `HUNTER-DLL-001/002`、也不计入 Dll 筛选。任一方不是 `valid`，或无法取得比较所需的身份信息时，不会省略。相同显示名的续期证书也会省略；仅有相同显示名但证书不同时仍要求两份签名都验证有效。
 9. Microsoft VC++ 运行库基线：候选 DLL 签名有效、签署者属于 Microsoft 发布者（`Microsoft Corporation`、`Microsoft Windows`、`Microsoft Windows Publisher` 或 `Microsoft Windows Software Compatibility Publisher`），且文件名属于 VC/UCRT 运行库时，按正常依赖省略，不生成 `dll.sibling` 事实。覆盖 `api-ms-win-crt-*.dll`、`ucrtbase.dll`、`msvcp_win.dll`，以及带版本号的 `vcruntime*`、`msvcp*`、`msvcr*`、`concrt*`、`vcomp*`、`vccorlib*` DLL。这个判断不要求它与启动 EXE 同签名者，也不要求名称在内置关注名单中；签名无效、未签名或签署者不是 Microsoft 的同名文件不会被省略。
 10. `HUNTER-DLL-002` 优先级：启动 EXE 签名有效且命中内置名单的 DLL 为 `unsigned`/`invalid` 时高；仅内置名单命中且这些 DLL 全部 `valid` 时低；其余（含 `unknown` 或任一名称为用户追加）为中。已被同签名或 VC++ 运行库基线过滤的候选不参与分级。`HUNTER-DLL-001` 仍按 EXE 与导入同名 DLL 的签名分级。

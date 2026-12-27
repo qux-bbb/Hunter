@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::json;
 
@@ -8,9 +9,9 @@ use crate::model::{
     Collection, EntryFact, Fact, ScanOptions, ScanReport, StartupEntry, TargetRole,
 };
 use crate::probe::{
-    DllCandidate, EnvironmentInfo, PeInspection, Probe, SignatureInspection, SignatureState,
-    SystemProbe, hidden_exclusion_reason, is_microsoft_publisher_name, normalize_watch_names,
-    normalized_signer_name,
+    DllCandidate, EnvironmentInfo, PathObservation, PeInspection, Probe, SignatureInspection,
+    SignatureState, SystemProbe, clear_scan_caches, hidden_exclusion_reason,
+    is_microsoft_publisher_name, normalize_watch_names, normalized_signer_name,
 };
 use crate::rules;
 use crate::util::{
@@ -29,6 +30,7 @@ pub fn scan_with(
     platform: &str,
     generated_at_unix: u64,
 ) -> ScanReport {
+    clear_scan_caches();
     let user_watch = normalize_watch_names(watch_dlls);
     let watch = merged_watch_names(&user_watch);
     let mut report = ScanReport::empty(platform, generated_at_unix);
@@ -41,15 +43,103 @@ pub fn scan_with(
         }
         report.entries.push(item.entry);
     }
+    // Entries often share targets such as svchost.exe, and PE candidate checks
+    // can revisit the same DLL. Memoize probe results for this scan only.
+    let cached_probe = CachingProbe::new(probe);
     // Collectors may invoke the built-in collection twice in tests; the first
     // pass only assigns IDs and stores observations.
     let entries = report.entries.clone();
     for entry in &entries {
-        analyze_entry(&mut report, entry, env, probe, &watch, &user_watch);
+        analyze_entry(&mut report, entry, env, &cached_probe, &watch, &user_watch);
     }
     report.findings = rules::evaluate(&report);
     report.refresh_summary();
     report
+}
+
+struct CachingProbe<'a> {
+    inner: &'a dyn Probe,
+    observations: Mutex<HashMap<String, PathObservation>>,
+    pe_inspections: Mutex<HashMap<String, PeInspection>>,
+    signatures: Mutex<HashMap<String, SignatureInspection>>,
+}
+
+impl<'a> CachingProbe<'a> {
+    fn new(inner: &'a dyn Probe) -> Self {
+        Self {
+            inner,
+            observations: Mutex::new(HashMap::new()),
+            pe_inspections: Mutex::new(HashMap::new()),
+            signatures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn key(path: &Path) -> String {
+        normalized_for_compare(path)
+    }
+}
+
+impl Probe for CachingProbe<'_> {
+    fn observe_path(&self, path: &Path, env: &EnvironmentInfo) -> PathObservation {
+        let key = Self::key(path);
+        if let Some(observation) = self
+            .observations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return observation;
+        }
+        let observation = self.inner.observe_path(path, env);
+        self.observations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, observation.clone());
+        observation
+    }
+
+    fn inspect_pe(&self, path: &Path, watch: &[String]) -> PeInspection {
+        let key = Self::key(path);
+        if let Some(inspection) = self
+            .pe_inspections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return inspection;
+        }
+        let inspection = self.inner.inspect_pe(path, watch);
+        self.pe_inspections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, inspection.clone());
+        inspection
+    }
+
+    fn signature(&self, path: &Path) -> SignatureState {
+        self.signature_inspection(path).state
+    }
+
+    fn signature_inspection(&self, path: &Path) -> SignatureInspection {
+        let key = Self::key(path);
+        if let Some(signature) = self
+            .signatures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return signature;
+        }
+        let signature = self.inner.signature_inspection(path);
+        self.signatures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, signature.clone());
+        signature
+    }
 }
 
 fn push_entry_fact(

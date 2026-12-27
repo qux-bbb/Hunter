@@ -22,6 +22,51 @@ struct FakeProbe {
     pe: HashMap<String, PeObservation>,
 }
 
+struct CountingProbe {
+    observations: AtomicU64,
+    pe_inspections: AtomicU64,
+    signatures: AtomicU64,
+}
+
+impl Default for CountingProbe {
+    fn default() -> Self {
+        Self {
+            observations: AtomicU64::new(0),
+            pe_inspections: AtomicU64::new(0),
+            signatures: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Probe for CountingProbe {
+    fn observe_path(&self, path: &Path, _env: &EnvironmentInfo) -> PathObservation {
+        self.observations.fetch_add(1, Ordering::SeqCst);
+        path_observation(&path.to_string_lossy())
+    }
+
+    fn inspect_pe(&self, _path: &Path, _watch: &[String]) -> PeInspection {
+        self.pe_inspections.fetch_add(1, Ordering::SeqCst);
+        PeInspection::Parsed(PeObservation {
+            imports: PeImports::default(),
+            candidates: vec![],
+        })
+    }
+
+    fn signature(&self, _path: &Path) -> SignatureState {
+        self.signatures.fetch_add(1, Ordering::SeqCst);
+        SignatureState::Valid
+    }
+
+    fn signature_inspection(&self, _path: &Path) -> SignatureInspection {
+        self.signatures.fetch_add(1, Ordering::SeqCst);
+        SignatureInspection {
+            state: SignatureState::Valid,
+            signer: Some("Microsoft Corporation".into()),
+            signer_cert_sha256: Some("a".repeat(64)),
+        }
+    }
+}
+
 struct WatchProbe {
     candidate: &'static str,
     imported: bool,
@@ -1140,6 +1185,39 @@ fn builtin_silver_fox_watchlist_alerts_on_same_directory_dll_even_when_not_impor
         assert_eq!(sibling.data["user_watch"], false);
         assert_eq!(sibling.data["watched"], true);
     }
+}
+
+#[test]
+fn scan_reuses_probe_results_for_identical_targets() {
+    let target_path = r"C:\Apps\shared-app.exe";
+    let make_entry = |name: &str| {
+        entry(
+            SourceKind::RegistryRun,
+            name,
+            target_path,
+            vec![target(target_path, TargetRole::Executable)],
+        )
+    };
+    let collection = Collection {
+        entries: vec![
+            CollectedEntry::new(make_entry("First")),
+            CollectedEntry::new(make_entry("Second")),
+        ],
+        coverage: vec![],
+    };
+    let probe = CountingProbe::default();
+    let report = scan_with(
+        collection,
+        &EnvironmentInfo::default(),
+        &probe,
+        &[],
+        "fixture",
+        1_700_000_000,
+    );
+    assert_eq!(report.summary.entries, 2);
+    assert_eq!(probe.observations.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.pe_inspections.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.signatures.load(Ordering::SeqCst), 1);
 }
 
 #[test]

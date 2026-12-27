@@ -202,6 +202,7 @@ enum AiStatus {
 pub struct HunterApp {
     report: Option<ScanReport>,
     detail_focus: FocusHandle,
+    ai_focus: FocusHandle,
     scan_state: ScanState,
     scan_generation: u64,
     scan_cancel: Arc<AtomicBool>,
@@ -211,7 +212,6 @@ pub struct HunterApp {
     scope_filter: ScopeFilter,
     search: Entity<InputState>,
     import_path: Entity<InputState>,
-    export_dir: Entity<InputState>,
     last_report_path: Option<PathBuf>,
     last_export_dir: Option<PathBuf>,
     show_import: bool,
@@ -239,6 +239,7 @@ impl HunterApp {
         let mut app = Self {
             report: None,
             detail_focus: cx.focus_handle(),
+            ai_focus: cx.focus_handle(),
             scan_state: ScanState::Idle,
             scan_generation: 0,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -251,16 +252,6 @@ impl HunterApp {
             }),
             import_path: cx
                 .new(|cx| InputState::new(window, cx).placeholder("要打开的 Hunter JSON 报告路径")),
-            export_dir: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("导出目录")
-                    .default_value(
-                        std::env::current_dir()
-                            .unwrap_or_else(|_| PathBuf::from("."))
-                            .to_string_lossy()
-                            .to_string(),
-                    )
-            }),
             last_report_path: None,
             last_export_dir: None,
             show_import: false,
@@ -296,7 +287,6 @@ impl HunterApp {
         let inputs = [
             app.search.clone(),
             app.import_path.clone(),
-            app.export_dir.clone(),
             app.endpoint_input.clone(),
             app.model_input.clone(),
             app.key_input.clone(),
@@ -393,6 +383,15 @@ impl HunterApp {
         // Focusing the detail pane puts keyboard events in the Root key
         // context so the built-in Ctrl+C action can copy the active selection.
         window.focus(&self.detail_focus, cx);
+    }
+
+    fn on_ai_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.ai_focus, cx);
     }
 
     fn on_cancel_scan(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -533,13 +532,45 @@ impl HunterApp {
     }
 
     fn on_export(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let directory = self.export_dir.read(cx).value().trim().to_string();
-        if directory.is_empty() {
-            self.message = "请填写导出目录。".into();
+        if self.report.is_none() {
+            self.message = "没有可导出的报告。请先扫描或打开报告。".into();
             cx.notify();
             return;
         }
-        let _ = self.export_report_to(Path::new(&directory), cx);
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("选择报告导出文件夹")),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(directory) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        let _ = this.export_report_to(&directory, cx);
+                    });
+                }
+            }
+            Ok(Ok(None)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.message = "未选择导出文件夹，未执行导出。".into();
+                    cx.notify();
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.message = format!("无法打开文件夹选择对话框：{error}。");
+                    cx.notify();
+                });
+            }
+            Err(_) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.message = "文件夹选择对话框未返回结果，未执行导出。".into();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn export_report_to(
@@ -547,13 +578,20 @@ impl HunterApp {
         directory: &Path,
         cx: &mut Context<Self>,
     ) -> Result<PathBuf, String> {
-        let result = (|| -> Result<PathBuf, String> {
+        let result = (|| -> Result<(PathBuf, bool), String> {
             let Some(report) = &self.report else {
                 return Err("没有可导出的报告。请先扫描或打开报告。".into());
             };
-            let directory = std::path::absolute(directory)
+            let requested_directory = std::path::absolute(directory)
                 .map_err(|error| format!("无法确定导出目录：{error}"))?;
-            fs::create_dir_all(&directory).map_err(|error| format!("无法创建导出目录：{error}"))?;
+            fs::create_dir_all(&requested_directory)
+                .map_err(|error| format!("无法创建导出目录：{error}"))?;
+            let directory = non_overwriting_export_directory(&requested_directory);
+            let changed_directory = directory != requested_directory;
+            if changed_directory {
+                fs::create_dir_all(&directory)
+                    .map_err(|error| format!("无法创建导出子目录：{error}"))?;
+            }
             let json_path = directory.join("hunter-report.json");
             let md_path = directory.join("hunter-report.md");
             let json = serde_json::to_string_pretty(report)
@@ -562,15 +600,22 @@ impl HunterApp {
                 .map_err(|error| format!("无法写入 {}：{error}", json_path.display()))?;
             fs::write(&md_path, report_markdown(report))
                 .map_err(|error| format!("无法写入 {}：{error}", md_path.display()))?;
-            Ok(directory)
+            Ok((directory, changed_directory))
         })();
         match result {
-            Ok(directory) => {
+            Ok((directory, changed_directory)) => {
                 self.last_export_dir = Some(directory.clone());
-                self.message = format!(
-                    "报告已导出到 {}。可点击「打开文件夹」直接定位；JSON 含本机路径与命令，请按敏感信息保管。",
-                    directory.display()
-                );
+                self.message = if changed_directory {
+                    format!(
+                        "目标目录已有同名报告，未覆盖原文件；新报告已导出到 {}。可点击「打开文件夹」直接定位；JSON 含本机路径与命令，请按敏感信息保管。",
+                        directory.display()
+                    )
+                } else {
+                    format!(
+                        "报告已导出到 {}。可点击「打开文件夹」直接定位；JSON 含本机路径与命令，请按敏感信息保管。",
+                        directory.display()
+                    )
+                };
                 cx.notify();
                 Ok(directory)
             }
@@ -1726,6 +1771,7 @@ impl HunterApp {
         let question = self.question_input.read(cx).value().to_string();
         let mut panel = div()
             .id("ai-scroll")
+            .test_support()
             .w(px(390.))
             .flex_none()
             .h_full()
@@ -1740,7 +1786,12 @@ impl HunterApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().font_weight(FontWeight::BOLD).child("AI 助手（可选）"))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .child(SelectableText::new("ai-panel-title", "AI 助手（可选）")),
+                    )
                     .child(
                         Button::new("close-ai")
                             .ghost()
@@ -1752,13 +1803,20 @@ impl HunterApp {
                 div()
                     .text_xs()
                     .text_color(p.muted)
-                    .child("本地证据不会自动联网。只有生成预览并点击发送后，才会把下方所选证据发送到填写的接口。AI 只能给建议，不能执行命令或修改规则结论。"),
+                    .child(SelectableText::new(
+                        "ai-privacy-hint",
+                        "本地证据不会自动联网。只有生成预览并点击发送后，才会把下方所选证据发送到填写的接口。AI 只能给建议，不能执行命令或修改规则结论。",
+                    )),
             )
-            .child(field_label("OpenAI 兼容端点", p))
+            .child(field_label("OpenAI 兼容端点", "ai-endpoint-label", p))
             .child(Input::new(&self.endpoint_input).id("ai-endpoint").cleanable(true))
-            .child(field_label("模型", p))
+            .child(field_label("模型", "ai-model-label", p))
             .child(Input::new(&self.model_input).id("ai-model").cleanable(true))
-            .child(field_label("API 密钥（仅当前会话内存；可留空给本机服务）", p))
+            .child(field_label(
+                "API 密钥（仅当前会话内存；可留空给本机服务）",
+                "ai-key-label",
+                p,
+            ))
             .child(Input::new(&self.key_input).id("ai-key"))
             .child(
                 Button::new("toggle-privacy")
@@ -1769,7 +1827,7 @@ impl HunterApp {
                     })
                     .on_click(cx.listener(Self::on_toggle_privacy)),
             )
-            .child(field_label("要问的问题", p))
+            .child(field_label("要问的问题", "ai-question-label", p))
             .child(Input::new(&self.question_input).id("ai-question").cleanable(true))
             .child(
                 div()
@@ -1788,8 +1846,14 @@ impl HunterApp {
                             .on_click(cx.listener(Self::on_send_ai)),
                     ),
             );
+        let mut results = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .track_focus(&self.ai_focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_ai_mouse_down));
         if thinking {
-            panel = panel.child(
+            results = results.child(
                 div()
                     .flex()
                     .items_center()
@@ -1800,29 +1864,37 @@ impl HunterApp {
                             .label("取消等待")
                             .on_click(cx.listener(Self::on_cancel_ai)),
                     )
-                    .child(div().text_color(p.accent).child("等待 AI 响应…")),
+                    .child(
+                        div()
+                            .text_color(p.accent)
+                            .child(SelectableText::new("ai-thinking", "等待 AI 响应…")),
+                    ),
             );
         }
         if let Some(pack) = &self.ai_preview {
             let exact = hunter_ai::request_preview(pack, &question);
-            panel = panel
+            results = results
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.muted)
-                        .child(SharedString::from(format!(
-                            "已生成发送预览：{} 启动项 / {} 事实；脱敏 {} 处；省略 {} 启动项 / {} 事实 / {} 线索",
-                            pack.included_entry_ids.len(),
-                            pack.included_fact_ids.len(),
-                            pack.redactions,
-                            pack.omitted_entries,
-                            pack.omitted_facts,
-                            pack.omitted_findings
-                        ))),
+                        .child(SelectableText::new(
+                            "ai-preview-summary",
+                            SharedString::from(format!(
+                                "已生成发送预览：{} 启动项 / {} 事实；脱敏 {} 处；省略 {} 启动项 / {} 事实 / {} 线索",
+                                pack.included_entry_ids.len(),
+                                pack.included_fact_ids.len(),
+                                pack.redactions,
+                                pack.omitted_entries,
+                                pack.omitted_facts,
+                                pack.omitted_findings
+                            )),
+                        )),
                 )
                 .child(
                     div()
                         .id("ai-preview")
+                        .test_support()
                         .h(px(230.))
                         .overflow_y_scroll()
                         .rounded_md()
@@ -1831,10 +1903,10 @@ impl HunterApp {
                         .border_color(p.border)
                         .p_3()
                         .text_xs()
-                        .child(clean(&exact)),
+                        .child(SelectableText::new("ai-preview-content", clean(&exact))),
                 );
         } else {
-            panel = panel.child(
+            results = results.child(
                 div()
                     .rounded_md()
                     .bg(p.panel_alt)
@@ -1843,34 +1915,41 @@ impl HunterApp {
                     .p_3()
                     .text_xs()
                     .text_color(p.muted)
-                    .child("尚未生成上下文。默认只包含当前选中的启动项及相关事实；未选择时包含整个报告，并明确标注因长度预算省略的内容。"),
+                    .child(SelectableText::new(
+                        "ai-preview-empty",
+                        "尚未生成上下文。默认只包含当前选中的启动项及相关事实；未选择时包含整个报告，并明确标注因长度预算省略的内容。",
+                    )),
             );
         }
         match &self.ai_status {
             AiStatus::Idle => {}
             AiStatus::Thinking => {
-                panel = panel.child(div().rounded_md().bg(p.accent_soft).p_3().text_xs().child(
-                    "正在请求模型。取消后旧请求结果会被丢弃；期间可以继续筛选或查看本地证据。",
+                results = results
+                    .child(div().rounded_md().bg(p.accent_soft).p_3().text_xs().child(
+                    SelectableText::new(
+                        "ai-requesting",
+                        "正在请求模型。取消后旧请求结果会被丢弃；期间可以继续筛选或查看本地证据。",
+                    ),
                 ));
             }
             AiStatus::Done => {}
             AiStatus::Cancelled => {
-                panel = panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child("已取消等待。不会显示旧响应。"),
-                );
+                results = results.child(div().text_xs().text_color(p.muted).child(
+                    SelectableText::new("ai-cancelled", "已取消等待。不会显示旧响应。"),
+                ));
             }
             AiStatus::Error(error) => {
-                panel = panel.child(
+                results = results.child(
                     div()
                         .rounded_md()
                         .bg(p.high_bg)
                         .text_color(p.high_fg)
                         .p_3()
                         .text_xs()
-                        .child(SharedString::from(format!("请求失败：{error}"))),
+                        .child(SelectableText::new(
+                            "ai-error",
+                            SharedString::from(format!("请求失败：{error}")),
+                        )),
                 );
             }
         }
@@ -1887,19 +1966,28 @@ impl HunterApp {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("模型建议（未经验证）"),
+                        .child(SelectableText::new(
+                            "ai-advice-title",
+                            "模型建议（未经验证）",
+                        )),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.muted)
-                        .child(SharedString::from(format!(
-                            "模型：{} · 核对到 {} 条已提供的事实引用 · 仅作建议，未改动本地证据",
-                            advice.model,
-                            advice.cited_fact_ids.len()
-                        ))),
+                        .child(SelectableText::new(
+                            "ai-advice-meta",
+                            SharedString::from(format!(
+                                "模型：{} · 核对到 {} 条已提供的事实引用 · 仅作建议，未改动本地证据",
+                                advice.model,
+                                advice.cited_fact_ids.len()
+                            )),
+                        )),
                 )
-                .child(div().child(clean(&advice.content)));
+                .child(div().child(SelectableText::new(
+                    "ai-advice-content",
+                    clean(&advice.content),
+                )));
             if !advice.unknown_fact_ids.is_empty() {
                 card = card.child(
                     div()
@@ -1908,10 +1996,13 @@ impl HunterApp {
                         .text_color(p.warn_fg)
                         .p_2()
                         .text_xs()
-                        .child(SharedString::from(format!(
-                            "回答引用了未提供的编号：{}。这些引用无法核对，请不要当作已证实事实。",
-                            advice.unknown_fact_ids.join("、")
-                        ))),
+                        .child(SelectableText::new(
+                            "ai-advice-unknown",
+                            SharedString::from(format!(
+                                "回答引用了未提供的编号：{}。这些引用无法核对，请不要当作已证实事实。",
+                                advice.unknown_fact_ids.join("、")
+                            )),
+                        )),
                 );
             }
             if advice.cited_fact_ids.is_empty() {
@@ -1922,11 +2013,15 @@ impl HunterApp {
                         .text_color(p.warn_fg)
                         .p_2()
                         .text_xs()
-                        .child("回答没有引用任何已提供的事实编号，请仅把它当作泛化建议。"),
+                        .child(SelectableText::new(
+                            "ai-advice-uncited",
+                            "回答没有引用任何已提供的事实编号，请仅把它当作泛化建议。",
+                        )),
                 );
             }
-            panel = panel.child(card);
+            results = results.child(card);
         }
+        panel = panel.child(results);
         panel
     }
 
@@ -1992,11 +2087,14 @@ fn section_title(text: &str, id: &str, _p: Palette) -> Div {
         ))
 }
 
-fn field_label(text: &str, p: Palette) -> Div {
+fn field_label(text: &str, id: &str, p: Palette) -> Div {
     div()
         .text_xs()
         .text_color(p.muted)
-        .child(SharedString::from(text.to_string()))
+        .child(SelectableText::new(
+            SharedString::from(id.to_string()),
+            SharedString::from(text.to_string()),
+        ))
 }
 
 fn labelled_list(title: &str, items: &[String], p: Palette, id_prefix: &str) -> Div {
@@ -2048,7 +2146,28 @@ fn open_directory(directory: &Path) -> Result<(), String> {
         .map_err(|error| format!("无法打开导出文件夹 {}：{error}", directory.display()))
 }
 
-pub fn run(initial_report: Option<ScanReport>, auto_scan: bool) {
+fn non_overwriting_export_directory(requested: &Path) -> PathBuf {
+    let occupied = ["hunter-report.json", "hunter-report.md"]
+        .iter()
+        .any(|name| requested.join(name).exists());
+    if !occupied {
+        return requested.to_path_buf();
+    }
+    let mut index = 1u64;
+    loop {
+        let candidate = requested.join(format!("hunter-export-{index}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+pub fn run(
+    initial_report: Option<ScanReport>,
+    initial_report_path: Option<PathBuf>,
+    auto_scan: bool,
+) {
     application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -2072,6 +2191,15 @@ pub fn run(initial_report: Option<ScanReport>, auto_scan: bool) {
             };
             open_window(options, cx, move |window, cx| {
                 let view = cx.new(|cx| HunterApp::new(window, cx, initial_report));
+                if let Some(path) = initial_report_path {
+                    view.update(cx, |this, cx| {
+                        if this.report.is_some() {
+                            this.last_report_path =
+                                Some(std::path::absolute(&path).unwrap_or(path));
+                            cx.notify();
+                        }
+                    });
+                }
                 if auto_scan {
                     view.update(cx, |this, cx| this.request_scan(cx));
                 }

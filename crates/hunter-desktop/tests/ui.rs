@@ -273,9 +273,15 @@ fn export_writes_reports_and_shows_an_open_folder_action() {
     ));
     let _ = std::fs::remove_dir_all(&directory);
     cx.update_window(handle.into(), |_, window, cx| {
-        app.update(cx, |app, cx| {
-            app.export_report_to(&directory, cx).unwrap();
-        });
+        let first = app.update(cx, |app, cx| app.export_report_to(&directory, cx).unwrap());
+        let original_json = std::fs::read_to_string(first.join("hunter-report.json")).unwrap();
+        let second = app.update(cx, |app, cx| app.export_report_to(&directory, cx).unwrap());
+        assert_eq!(second, directory.join("hunter-export-1"));
+        assert_eq!(
+            std::fs::read_to_string(first.join("hunter-report.json")).unwrap(),
+            original_json,
+            "existing report must not be overwritten"
+        );
         window.render_frame(cx);
         assert!(window.find("open-export-folder").visible());
         assert!(window.find("dismiss-export-bar").visible());
@@ -294,6 +300,60 @@ fn export_writes_reports_and_shows_an_open_folder_action() {
     let json = std::fs::read_to_string(directory.join("hunter-report.json")).unwrap();
     let report: ScanReport = serde_json::from_str(&json).unwrap();
     assert_eq!(report.summary.entries, 2);
+    assert!(directory.join("hunter-report.md").is_file());
+    assert!(
+        directory
+            .join("hunter-export-1")
+            .join("hunter-report.json")
+            .is_file()
+    );
+    assert!(
+        directory
+            .join("hunter-export-1")
+            .join("hunter-report.md")
+            .is_file()
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn export_button_uses_the_native_folder_picker() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window(&mut cx, fixture_report());
+    let window_handle = gpui_kit::AnyWindowHandle::from(handle);
+    let directory = std::env::temp_dir().join(format!(
+        "hunter-ui-export-picker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("export", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    let selected = directory.clone();
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(!options.files);
+        assert!(options.directories);
+        assert!(!options.multiple);
+        Some(vec![selected.clone()])
+    });
+    cx.run_until_parked();
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(app.read(cx).report().is_some());
+        assert!(window.find("open-export-folder").visible());
+    })
+    .unwrap();
+
+    assert!(directory.join("hunter-report.json").is_file());
     assert!(directory.join("hunter-report.md").is_file());
     std::fs::remove_dir_all(&directory).unwrap();
 }
@@ -362,6 +422,46 @@ fn ai_panel_only_exposes_send_after_local_preview_is_prepared() {
         window.click("toggle-privacy", cx);
         assert_eq!(app.read(cx).privacy_mode(), Privacy::Detailed);
         assert!(app.read(cx).ai_preview().is_none());
+    })
+    .unwrap();
+}
+
+#[test]
+fn ai_preview_text_can_be_selected_and_copied() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window(&mut cx, fixture_report());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-ai", cx);
+        window.render_frame(cx);
+        window.click("prepare-ai", cx);
+        window.render_frame(cx);
+        window.scroll(
+            "ai-scroll",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-500.))),
+            cx,
+        );
+        window.render_frame(cx);
+        let preview = app
+            .read(cx)
+            .ai_preview()
+            .cloned()
+            .expect("preview prepared");
+        let bounds = window.find("ai-preview").bounds();
+        let y = bounds.origin.y + px(14.);
+        window.drag(
+            gpui_kit::point(bounds.origin.x + px(16.), y),
+            gpui_kit::point(bounds.origin.x + bounds.size.width - px(16.), y),
+            cx,
+        );
+        window.press("ctrl-c", cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("selection copied to clipboard");
+        assert!(!copied.trim().is_empty());
+        assert!(preview.preview.contains(copied.trim()));
     })
     .unwrap();
 }
