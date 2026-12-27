@@ -212,6 +212,7 @@ pub struct HunterApp {
     search: Entity<InputState>,
     import_path: Entity<InputState>,
     export_dir: Entity<InputState>,
+    last_report_path: Option<PathBuf>,
     last_export_dir: Option<PathBuf>,
     show_import: bool,
     ai_open: bool,
@@ -260,6 +261,7 @@ impl HunterApp {
                             .to_string(),
                     )
             }),
+            last_report_path: None,
             last_export_dir: None,
             show_import: false,
             ai_open: false,
@@ -349,6 +351,7 @@ impl HunterApp {
                 }
                 this.selected = initial_selection(&report);
                 this.report = Some(report);
+                this.last_report_path = None;
                 this.scan_state = ScanState::Ready;
                 this.message = format!(
                     "扫描完成：{} 个启动项。只读检查，未改动系统。",
@@ -422,8 +425,63 @@ impl HunterApp {
     }
 
     fn on_toggle_import(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_import = !self.show_import;
+        if self.show_import {
+            self.show_import = false;
+            cx.notify();
+            return;
+        }
+        self.show_import = true;
         cx.notify();
+        self.prompt_open_report(cx);
+    }
+
+    fn on_choose_report(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_import = true;
+        cx.notify();
+        self.prompt_open_report(cx);
+    }
+
+    fn prompt_open_report(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("选择 Hunter JSON 报告")),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.open_report(path, cx));
+                }
+            }
+            Ok(Ok(None)) => {
+                let _ = this.update(cx, |this, cx| {
+                    if this.show_import {
+                        this.message =
+                            "未选择报告文件；可在当前栏手动填写路径，或点击「选择报告文件…」再次选择。"
+                                .into();
+                        cx.notify();
+                    }
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.show_import = true;
+                    this.message = format!(
+                        "无法打开文件选择对话框：{error}。可在当前栏手动填写报告路径。"
+                    );
+                    cx.notify();
+                });
+            }
+            Err(_) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.show_import = true;
+                    this.message = "文件选择对话框未返回结果；可手动填写报告路径。".into();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn on_open_report(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -436,7 +494,7 @@ impl HunterApp {
             .map_err(|error| format!("无法读取 {}：{error}", path.display()))
             .and_then(|text| {
                 serde_json::from_str::<ScanReport>(&text)
-                    .map_err(|error| format!("不是有效的 Hunter 报告：{error}"))
+                    .map_err(|error| format!("{}：不是有效的 Hunter 报告：{error}", path.display()))
             }) {
             Ok(report) if report.schema_version > hunter_core::REPORT_SCHEMA_VERSION => {
                 self.message = format!(
@@ -459,6 +517,8 @@ impl HunterApp {
                 self.ai_advice = None;
                 self.ai_status = AiStatus::Idle;
                 self.show_import = false;
+                self.last_report_path =
+                    Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
                 self.message = format!(
                     "已打开报告 {}。它是本地快照，不会随系统变化；重新扫描会读取当前系统。",
                     path.display()
@@ -520,6 +580,29 @@ impl HunterApp {
                 Err(error)
             }
         }
+    }
+
+    fn on_open_report_folder(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(parent) = self
+            .last_report_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf)
+        else {
+            self.message = "还没有可打开的报告文件夹。请先打开本地报告。".into();
+            cx.notify();
+            return;
+        };
+        self.message = match open_directory(&parent) {
+            Ok(()) => format!("已打开报告所在文件夹：{}", parent.display()),
+            Err(error) => error,
+        };
+        cx.notify();
+    }
+
+    fn on_dismiss_report_bar(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.last_report_path = None;
+        cx.notify();
     }
 
     fn on_open_export_folder(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -750,6 +833,9 @@ impl Render for HunterApp {
         if matches!(self.scan_state, ScanState::Scanning) {
             root = root.child(self.render_scanning_banner(p));
         }
+        if let Some(report_path) = &self.last_report_path {
+            root = root.child(self.render_report_bar(report_path, cx, p));
+        }
         if let Some(directory) = &self.last_export_dir {
             root = root.child(self.render_export_bar(directory, cx, p));
         }
@@ -787,6 +873,48 @@ impl Render for HunterApp {
 }
 
 impl HunterApp {
+    fn render_report_bar(&self, report_path: &Path, cx: &mut Context<Self>, p: Palette) -> Div {
+        div()
+            .mx_5()
+            .mb_2()
+            .p_3()
+            .rounded_lg()
+            .bg(p.panel_alt)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .flex_none()
+                    .child("当前报告"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(p.text)
+                    .truncate()
+                    .child(SharedString::from(report_path.display().to_string())),
+            )
+            .child(
+                Button::new("open-report-folder")
+                    .primary()
+                    .label("打开所在文件夹")
+                    .on_click(cx.listener(Self::on_open_report_folder)),
+            )
+            .child(
+                Button::new("dismiss-report-bar")
+                    .ghost()
+                    .label("关闭")
+                    .on_click(cx.listener(Self::on_dismiss_report_bar)),
+            )
+    }
+
     fn render_export_bar(&self, directory: &Path, cx: &mut Context<Self>, p: Palette) -> Div {
         div()
             .mx_5()
@@ -1162,9 +1290,14 @@ impl HunterApp {
                 ),
             )
             .child(
-                Button::new("load-report")
+                Button::new("choose-report")
                     .primary()
-                    .label("读取本地报告")
+                    .label("选择报告文件…")
+                    .on_click(cx.listener(Self::on_choose_report)),
+            )
+            .child(
+                Button::new("load-report")
+                    .label("读取路径")
                     .on_click(cx.listener(Self::on_open_report)),
             )
     }

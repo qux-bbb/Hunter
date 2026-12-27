@@ -128,6 +128,66 @@ fn opening_without_report_does_not_scan_automatically() {
 }
 
 #[test]
+fn open_report_uses_native_picker_and_shows_report_location() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let report_path = std::env::temp_dir().join(format!(
+        "hunter-ui-open-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &report_path,
+        serde_json::to_string_pretty(&fixture_report()).unwrap(),
+    )
+    .unwrap();
+    let (handle, app) = open_root_window_from(&mut cx, None);
+    let window_handle = gpui_kit::AnyWindowHandle::from(handle);
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("open-report", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("import-path").visible());
+        assert!(window.find("choose-report").visible());
+        assert!(app.read(cx).report().is_none());
+        window.click("choose-report", cx);
+    })
+    .unwrap();
+
+    assert!(cx.did_prompt_for_paths());
+    let selected = report_path.clone();
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(options.files);
+        assert!(!options.directories);
+        assert!(!options.multiple);
+        Some(vec![selected.clone()])
+    });
+    cx.run_until_parked();
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(app.read(cx).report().is_some());
+        assert!(window.find("open-report-folder").visible());
+        assert!(window.try_find("import-path").is_none());
+        window.click("dismiss-report-bar", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("open-report-folder").is_none());
+    })
+    .unwrap();
+
+    std::fs::remove_file(&report_path).unwrap();
+}
+
+#[test]
 fn detail_raw_fields_expose_working_copy_controls() {
     let mut cx = test_context();
     cx.update(gpui_kit::init);
