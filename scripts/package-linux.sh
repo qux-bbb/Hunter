@@ -45,16 +45,18 @@ for binary in target/release/hunter-cli target/release/hunter; do
 done
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/docs" "$DIST"
+mkdir -p "$STAGE/docs" "$STAGE/assets" "$DIST"
 rm -f "$ARCHIVE" "$ARCHIVE.sha256"
 
 install -m 755 target/release/hunter-cli "$STAGE/hunter-cli"
 install -m 755 target/release/hunter "$STAGE/hunter"
-for file in README.md LICENSE THIRD_PARTY_NOTICES.md Cargo.lock; do
+for file in README.md LICENSE THIRD_PARTY_NOTICES.md; do
   cp "$file" "$STAGE/$file"
 done
 cp -R docs/. "$STAGE/docs/"
-cp -R assets "$STAGE/assets"
+# Application icons are compiled into the executables. Only the PNG shown by
+# README.md is useful to the unpacked user-facing package.
+install -m 644 assets/hunter-256.png "$STAGE/assets/hunter-256.png"
 
 tar -C "$STAGE" -czf "$ARCHIVE" .
 (

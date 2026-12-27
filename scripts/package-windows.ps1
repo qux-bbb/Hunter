@@ -32,11 +32,15 @@ try {
 
     Copy-Item -LiteralPath $cli -Destination (Join-Path $stage 'hunter-cli.exe')
     Copy-Item -LiteralPath $desktop -Destination (Join-Path $stage 'hunter.exe')
-    foreach ($file in @('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'Cargo.lock')) {
+    foreach ($file in @('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         Copy-Item -LiteralPath (Join-Path $root $file) -Destination (Join-Path $stage $file)
     }
     Copy-Item -LiteralPath (Join-Path $root 'docs') -Destination (Join-Path $stage 'docs') -Recurse
-    Copy-Item -LiteralPath (Join-Path $root 'assets') -Destination (Join-Path $stage 'assets') -Recurse
+    # Application icons are compiled into the executables. Only the PNG shown
+    # by README.md is useful to the unpacked user-facing package.
+    $assets = Join-Path $stage 'assets'
+    New-Item -ItemType Directory -Force -Path $assets | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root 'assets\hunter-256.png') -Destination (Join-Path $assets 'hunter-256.png')
 
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -CompressionLevel Optimal
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
