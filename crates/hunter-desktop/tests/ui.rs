@@ -172,6 +172,33 @@ fn detail_raw_fields_expose_working_copy_controls() {
 }
 
 #[test]
+fn detail_text_can_be_selected_and_copied_with_ctrl_c() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let report = fixture_report();
+    let origin = report.entries[0].origin.clone();
+    let (handle, _) = open_root_window(&mut cx, report);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window.find("copy-detail-E0001-origin-value-box").bounds();
+        let y = bounds.origin.y + bounds.size.height / 2.;
+        window.drag(
+            gpui_kit::point(bounds.origin.x + px(3.), y),
+            gpui_kit::point(bounds.origin.x + bounds.size.width - px(3.), y),
+            cx,
+        );
+        window.press("ctrl-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(origin.as_str())
+        );
+    })
+    .unwrap();
+}
+
+#[test]
 fn filters_select_rows_and_survive_empty_categories() {
     let mut cx = test_context();
     cx.update(gpui_kit::init);

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
@@ -154,13 +155,30 @@ fn badge(text: &str, bg: Rgba, fg: Rgba) -> Div {
 }
 
 fn severity_badge(severity: Severity, p: Palette) -> Div {
-    let (bg, fg) = match severity {
+    let (bg, fg) = severity_colors(severity, p);
+    badge(severity.label(), bg, fg)
+}
+
+fn severity_colors(severity: Severity, p: Palette) -> (Rgba, Rgba) {
+    match severity {
         Severity::High => (p.high_bg, p.high_fg),
         Severity::Medium => (p.medium_bg, p.medium_fg),
         Severity::Low => (p.low_bg, p.low_fg),
         Severity::Info => (p.info_bg, p.info_fg),
-    };
-    badge(severity.label(), bg, fg)
+    }
+}
+
+fn selectable_severity_badge(severity: Severity, id: String, p: Palette) -> Div {
+    let (bg, fg) = severity_colors(severity, p);
+    div()
+        .flex_none()
+        .rounded_md()
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .px_2()
+        .py_1()
+        .child(SelectableText::new(id, severity.label()))
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +200,7 @@ enum AiStatus {
 
 pub struct HunterApp {
     report: Option<ScanReport>,
+    detail_focus: FocusHandle,
     scan_state: ScanState,
     scan_generation: u64,
     scan_cancel: Arc<AtomicBool>,
@@ -216,6 +235,7 @@ impl HunterApp {
     ) -> Self {
         let mut app = Self {
             report: None,
+            detail_focus: cx.focus_handle(),
             scan_state: ScanState::Idle,
             scan_generation: 0,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -356,6 +376,17 @@ impl HunterApp {
                 cx.notify();
             }
         }
+    }
+
+    fn on_detail_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Focusing the detail pane puts keyboard events in the Root key
+        // context so the built-in Ctrl+C action can copy the active selection.
+        window.focus(&self.detail_focus, cx);
     }
 
     fn on_cancel_scan(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -695,7 +726,7 @@ impl Render for HunterApp {
 
         let list = self.render_list(cx, p, rows);
         let has_report = self.report.is_some();
-        let detail = self.render_detail(detail, has_report, p);
+        let detail = self.render_detail(detail, has_report, p, cx);
         let mut body = div()
             .id("main-body")
             .flex_1()
@@ -1206,9 +1237,12 @@ impl HunterApp {
         detail: Option<DetailView>,
         has_report: bool,
         p: Palette,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut panel = div()
             .id("detail-scroll")
+            .track_focus(&self.detail_focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_detail_mouse_down))
             .flex_1()
             .min_w(px(0.))
             .h_full()
@@ -1219,11 +1253,14 @@ impl HunterApp {
             .flex_col()
             .gap_3();
         let Some(detail) = detail else {
-            return panel.child(div().mt_8().text_color(p.muted).child(if has_report {
-                "选择左侧启动项查看原始配置、事实依据和排查建议。"
-            } else {
-                DETAIL_EMPTY_SCAN_PROMPT
-            }));
+            return panel.child(div().mt_8().text_color(p.muted).child(SelectableText::new(
+                "detail-empty",
+                if has_report {
+                    "选择左侧启动项查看原始配置、事实依据和排查建议。"
+                } else {
+                    DETAIL_EMPTY_SCAN_PROMPT
+                },
+            )));
         };
         panel = panel
             .child(
@@ -1231,26 +1268,40 @@ impl HunterApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_xs().text_color(p.muted).child(detail.id.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(SelectableText::new(
+                                format!("detail-{}-id", detail.id),
+                                clean(&detail.id),
+                            )),
+                    )
                     .child(div().text_xs().text_color(p.muted).child("·"))
                     .child(
                         div()
                             .text_xs()
                             .text_color(p.muted)
-                            .child(SharedString::from(format!(
-                                "{} · {}",
-                                detail.source, detail.scope
-                            ))),
+                            .child(SelectableText::new(
+                                format!("detail-{}-source", detail.id),
+                                SharedString::from(format!("{} · {}", detail.source, detail.scope)),
+                            )),
                     ),
             )
             .child(
                 div()
                     .text_xl()
                     .font_weight(FontWeight::BOLD)
-                    .child(clean(&detail.name)),
+                    .child(SelectableText::new(
+                        format!("detail-{}-name", detail.id),
+                        clean(&detail.name),
+                    )),
             );
         if !detail.description.is_empty() {
-            panel = panel.child(div().text_color(p.muted).child(clean(&detail.description)));
+            panel = panel.child(div().text_color(p.muted).child(SelectableText::new(
+                format!("detail-{}-description", detail.id),
+                clean(&detail.description),
+            )));
         }
         panel = panel.child(
             div()
@@ -1262,12 +1313,20 @@ impl HunterApp {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("原始配置"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(SelectableText::new(
+                            format!("detail-{}-raw-title", detail.id),
+                            "原始配置",
+                        )),
+                )
                 .child(kv(
                     "来源位置",
                     &detail.origin,
                     p,
-                    Some(&format!("copy-detail-{}-origin", detail.id)),
+                    &format!("copy-detail-{}-origin", detail.id),
+                    true,
                 ))
                 .child(kv(
                     "启动命令",
@@ -1277,9 +1336,8 @@ impl HunterApp {
                         &detail.command
                     },
                     p,
-                    (!detail.command.is_empty())
-                        .then(|| format!("copy-detail-{}-command", detail.id))
-                        .as_deref(),
+                    &format!("copy-detail-{}-command", detail.id),
+                    !detail.command.is_empty(),
                 )),
         );
         if !detail.metadata.is_empty() {
@@ -1289,7 +1347,8 @@ impl HunterApp {
                     key,
                     value,
                     p,
-                    Some(&format!("copy-detail-{}-meta-{key}", detail.id)),
+                    &format!("copy-detail-{}-meta-{key}", detail.id),
+                    true,
                 ));
             }
             panel = panel.child(
@@ -1302,14 +1361,22 @@ impl HunterApp {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("来源附加字段"),
+                            .child(SelectableText::new(
+                                format!("detail-{}-meta-title", detail.id),
+                                "来源附加字段",
+                            )),
                     )
                     .child(meta),
             );
         }
         if !detail.findings.is_empty() {
-            panel = panel.child(section_title("规则线索与人工核对", p));
-            for finding in &detail.findings {
+            panel = panel.child(section_title(
+                "规则线索与人工核对",
+                &format!("detail-{}-findings-title", detail.id),
+                p,
+            ));
+            for (finding_index, finding) in detail.findings.iter().enumerate() {
+                let finding_prefix = format!("detail-{}-finding-{finding_index}", detail.id);
                 let mut card =
                     div()
                         .rounded_lg()
@@ -1325,38 +1392,67 @@ impl HunterApp {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(severity_badge(finding.severity, p))
-                                .child(div().text_xs().text_color(p.muted).child(
-                                    SharedString::from(format!(
-                                        "{} · {}",
-                                        finding.id, finding.rule_id
-                                    )),
+                                .child(selectable_severity_badge(
+                                    finding.severity,
+                                    format!("{finding_prefix}-severity"),
+                                    p,
                                 ))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(clean(&finding.title)),
-                                ),
+                                .child(div().text_xs().text_color(p.muted).child(
+                                    SelectableText::new(
+                                        format!("{finding_prefix}-id"),
+                                        SharedString::from(format!(
+                                            "{} · {}",
+                                            finding.id, finding.rule_id
+                                        )),
+                                    ),
+                                ))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                    SelectableText::new(
+                                        format!("{finding_prefix}-title"),
+                                        clean(&finding.title),
+                                    ),
+                                )),
                         )
-                        .child(div().child(clean(&finding.summary)))
-                        .child(div().text_color(p.muted).child(clean(&finding.explanation)));
+                        .child(div().child(SelectableText::new(
+                            format!("{finding_prefix}-summary"),
+                            clean(&finding.summary),
+                        )))
+                        .child(div().text_color(p.muted).child(SelectableText::new(
+                            format!("{finding_prefix}-explanation"),
+                            clean(&finding.explanation),
+                        )));
                 if !finding.benign.is_empty() {
-                    card = card.child(labelled_list("也可能是正常行为", &finding.benign, p));
+                    card = card.child(labelled_list(
+                        "也可能是正常行为",
+                        &finding.benign,
+                        p,
+                        &format!("{finding_prefix}-benign"),
+                    ));
                 }
                 if !finding.next_steps.is_empty() {
-                    card = card.child(labelled_list("建议的人工核对步骤", &finding.next_steps, p));
+                    card = card.child(labelled_list(
+                        "建议的人工核对步骤",
+                        &finding.next_steps,
+                        p,
+                        &format!("{finding_prefix}-next"),
+                    ));
                 }
                 panel = panel.child(card);
             }
         }
         panel = panel.child(section_title(
             &format!("事实与证据（{}）", detail.facts.len()),
+            &format!("detail-{}-facts-title", detail.id),
             p,
         ));
         if detail.facts.is_empty() {
-            panel = panel.child(div().text_color(p.muted).child("这个条目没有附加事实。"));
+            panel = panel.child(div().text_color(p.muted).child(SelectableText::new(
+                format!("detail-{}-facts-empty", detail.id),
+                "这个条目没有附加事实。",
+            )));
         }
-        for fact in &detail.facts {
+        for (fact_index, fact) in detail.facts.iter().enumerate() {
+            let fact_prefix = format!("detail-{}-fact-{fact_index}", detail.id);
             let card = div()
                 .rounded_md()
                 .bg(p.panel)
@@ -1372,15 +1468,37 @@ impl HunterApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().text_color(p.accent).child(fact.id.clone()))
-                        .child(div().text_xs().text_color(p.muted).child(clean(&fact.kind))),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.accent)
+                                .child(SelectableText::new(
+                                    format!("{fact_prefix}-id"),
+                                    clean(&fact.id),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(SelectableText::new(
+                                    format!("{fact_prefix}-kind"),
+                                    clean(&fact.kind),
+                                )),
+                        ),
                 )
-                .child(div().child(clean(&fact.summary)))
+                .child(div().child(SelectableText::new(
+                    format!("{fact_prefix}-summary"),
+                    clean(&fact.summary),
+                )))
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.muted)
-                        .child(SharedString::from(format!("依据：{}", fact.evidence))),
+                        .child(SelectableText::new(
+                            format!("{fact_prefix}-evidence"),
+                            SharedString::from(format!("依据：{}", fact.evidence)),
+                        )),
                 );
             if fact.kind == "pe.imports" {
                 // Import names are folded into the summary for other rules;
@@ -1614,7 +1732,7 @@ impl HunterApp {
     }
 }
 
-fn kv(key: &str, value: &str, p: Palette, copy_id: Option<&str>) -> Div {
+fn kv(key: &str, value: &str, p: Palette, id_prefix: &str, copyable: bool) -> Div {
     let mut row = div()
         .flex()
         .items_start()
@@ -1625,12 +1743,25 @@ fn kv(key: &str, value: &str, p: Palette, copy_id: Option<&str>) -> Div {
                 .flex_none()
                 .text_xs()
                 .text_color(p.muted)
-                .child(clean(key)),
+                .child(SelectableText::new(
+                    format!("{id_prefix}-label"),
+                    clean(key),
+                )),
         )
-        .child(div().flex_1().min_w(px(0.)).child(clean(value)));
-    if let Some(copy_id) = copy_id {
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .id(format!("{id_prefix}-value-box"))
+                .test_support()
+                .child(SelectableText::new(
+                    format!("{id_prefix}-value"),
+                    clean(value),
+                )),
+        );
+    if copyable {
         row = row.child(
-            Clipboard::new(SharedString::from(copy_id.to_string()))
+            Clipboard::new(SharedString::from(id_prefix.to_string()))
                 .value(sanitize_text(value))
                 .tooltip("复制")
                 .accessibility_label(SharedString::from(format!("复制 {key}"))),
@@ -1639,11 +1770,14 @@ fn kv(key: &str, value: &str, p: Palette, copy_id: Option<&str>) -> Div {
     row
 }
 
-fn section_title(text: &str, _p: Palette) -> Div {
+fn section_title(text: &str, id: &str, _p: Palette) -> Div {
     div()
         .mt_1()
         .font_weight(FontWeight::BOLD)
-        .child(SharedString::from(text.to_string()))
+        .child(SelectableText::new(
+            SharedString::from(id.to_string()),
+            SharedString::from(text.to_string()),
+        ))
 }
 
 fn field_label(text: &str, p: Palette) -> Div {
@@ -1653,15 +1787,18 @@ fn field_label(text: &str, p: Palette) -> Div {
         .child(SharedString::from(text.to_string()))
 }
 
-fn labelled_list(title: &str, items: &[String], p: Palette) -> Div {
+fn labelled_list(title: &str, items: &[String], p: Palette, id_prefix: &str) -> Div {
     let mut list = div().flex().flex_col().gap_1();
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         list = list.child(
             div()
                 .flex()
                 .gap_2()
                 .child(div().text_color(p.muted).child("•"))
-                .child(div().flex_1().child(clean(item))),
+                .child(div().flex_1().child(SelectableText::new(
+                    format!("{id_prefix}-item-{index}"),
+                    clean(item),
+                ))),
         );
     }
     div()
@@ -1673,7 +1810,10 @@ fn labelled_list(title: &str, items: &[String], p: Palette) -> Div {
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.muted)
-                .child(SharedString::from(title.to_string())),
+                .child(SelectableText::new(
+                    format!("{id_prefix}-title"),
+                    SharedString::from(title.to_string()),
+                )),
         )
         .child(list)
 }
