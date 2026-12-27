@@ -206,7 +206,7 @@ fn collect_registry_run() -> Collection {
                     } else {
                         "Run 注册表值".into()
                     },
-                    origin: format!("{hive_label}\\{subkey}\\\\{value_name}"),
+                    origin: registry_run_origin(hive_label, subkey, &value_name),
                     enabled: true,
                     launch: make_launch_from_line(&command, None),
                     metadata,
@@ -223,6 +223,10 @@ fn collect_registry_run() -> Collection {
         true,
     ));
     collection
+}
+
+fn registry_run_origin(hive_label: &str, subkey: &str, value_name: &str) -> String {
+    format!("{hive_label}\\{subkey}\\{value_name}")
 }
 
 fn merge_identical_registry_view_entries(entries: Vec<CollectedEntry>) -> Vec<CollectedEntry> {
@@ -1356,6 +1360,20 @@ mod tests {
         assert_eq!(duration_minutes("PT1H"), Some(60.0));
         assert_eq!(duration_minutes("P1D"), Some(1440.0));
         assert_eq!(duration_minutes("bad"), None);
+    }
+
+    #[test]
+    fn registry_run_origin_uses_a_single_separator_before_the_value_name() {
+        let origin = registry_run_origin(
+            "HKCU",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "BaiduYunDetect",
+        );
+        assert_eq!(
+            origin,
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\BaiduYunDetect"
+        );
+        assert!(!origin.contains(r"\\"));
     }
 
     #[test]
