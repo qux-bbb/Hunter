@@ -460,25 +460,26 @@ pub fn ask(
 }
 
 fn normalized_endpoint(endpoint: &str) -> Result<String, AiError> {
-    let trimmed = endpoint.trim_end_matches('/');
-    let lower = trimmed.to_ascii_lowercase();
-    let https = lower.starts_with("https://");
-    let local_http = lower.strip_prefix("http://").is_some_and(|rest| {
-        let authority = rest.split('/').next().unwrap_or("");
-        let host = if authority.starts_with('[') {
-            authority
-                .split_once(']')
-                .map(|(inside, _)| format!("{inside}]"))
-        } else {
-            authority.split(':').next().map(str::to_string)
-        };
-        host.as_deref()
-            .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
-    });
-    if !https && !local_http {
+    let cleaned = strip_endpoint_format_chars(endpoint);
+    let trimmed = cleaned.trim_end_matches('/');
+    if trimmed.contains(['\r', '\n', '\0']) {
         return Err(AiError::InsecureEndpoint);
     }
-    if trimmed.contains(['\r', '\n', '\0']) {
+    let url = reqwest::Url::parse(trimmed).map_err(|_| AiError::InsecureEndpoint)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(AiError::InsecureEndpoint);
+    }
+    let local_http = url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "[::1]"
+                || host == "::1"
+        });
+    if url.scheme() != "https" && !local_http {
         return Err(AiError::InsecureEndpoint);
     }
     if trimmed.ends_with("/chat/completions") {
@@ -486,6 +487,26 @@ fn normalized_endpoint(endpoint: &str) -> Result<String, AiError> {
     } else {
         Ok(format!("{trimmed}/chat/completions"))
     }
+}
+
+fn strip_endpoint_format_chars(endpoint: &str) -> String {
+    endpoint
+        .trim()
+        .chars()
+        .filter(|character| {
+            !matches!(
+                *character,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+        })
+        .collect()
 }
 
 fn read_body(
@@ -684,6 +705,14 @@ mod tests {
     fn endpoint_requires_https_except_loopback() {
         assert!(normalized_endpoint("http://example.test/v1").is_err());
         assert!(normalized_endpoint("http://127.0.0.1:11434/v1").is_ok());
+        assert!(normalized_endpoint("http://127.0.0.1:9787/v1").is_ok());
+        assert!(normalized_endpoint("http://localhost:9787/v1").is_ok());
+        assert!(normalized_endpoint("http://[::1]:9787/v1").is_ok());
+        assert!(normalized_endpoint("\u{feff}http://127.0.0.1:9787/v1\u{200b}").is_ok());
+        assert!(normalized_endpoint(" http://127.0.0.1:9787/v1\t").is_ok());
+        assert!(normalized_endpoint("http://127.0.0.2:9787/v1").is_err());
+        assert!(normalized_endpoint("http://localhost.example.test/v1").is_err());
+        assert!(normalized_endpoint("http://user:secret@127.0.0.1/v1").is_err());
         assert_eq!(
             normalized_endpoint("https://api.example.test/v1/").unwrap(),
             "https://api.example.test/v1/chat/completions"

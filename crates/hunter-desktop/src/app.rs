@@ -297,8 +297,22 @@ impl HunterApp {
                 &input,
                 |this: &mut Self, _state, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
-                        if this.ai_preview.is_some() && _state == this.endpoint_input {
-                            this.ai_preview = None;
+                        let ai_input = _state == this.endpoint_input
+                            || _state == this.model_input
+                            || _state == this.key_input
+                            || _state == this.question_input;
+                        if ai_input {
+                            if matches!(this.ai_status, AiStatus::Thinking) {
+                                this.ai_cancel.store(true, Ordering::SeqCst);
+                                this.ai_generation = this.ai_generation.wrapping_add(1);
+                            }
+                            if !matches!(this.ai_status, AiStatus::Idle) {
+                                this.ai_status = AiStatus::Idle;
+                            }
+                            this.ai_advice = None;
+                            if _state == this.endpoint_input {
+                                this.ai_preview = None;
+                            }
                         }
                         cx.notify();
                     }
@@ -707,6 +721,10 @@ impl HunterApp {
             pack.omitted_entries,
             pack.omitted_facts
         );
+        if !matches!(self.ai_status, AiStatus::Thinking) {
+            self.ai_status = AiStatus::Idle;
+            self.ai_advice = None;
+        }
         self.ai_preview = Some(pack);
         cx.notify();
     }
@@ -1941,6 +1959,8 @@ impl HunterApp {
             AiStatus::Error(error) => {
                 results = results.child(
                     div()
+                        .id("ai-error-box")
+                        .test_support()
                         .rounded_md()
                         .bg(p.high_bg)
                         .text_color(p.high_fg)
