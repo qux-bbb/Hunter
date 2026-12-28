@@ -2,6 +2,19 @@
 
 规则集版本：`2026.12.10`，规则实现版本：`1`。优先级 `high / medium / low / info` 表示人工核对顺序，不是恶意概率。
 
+## 检查能力概览
+
+| 需求 | Hunter 的事实依据 |
+|---|---|
+| 隐藏文件 | 只看启动目标文件自身：Windows 文件带隐藏/系统属性，或 Linux 目标名带点前缀，命中时按**高优先级线索**处理。目录隐藏不参与，`AppData`、`ProgramData` 以及 `~/.config`、`~/.local` 等祖先不算。受保护系统包/组件路径、登录环境点文件和 `--exclude-hidden` 路径会排除，只保留为非线索事实。 |
+| 文件夹拒绝访问 | 对发现的启动目标和所在目录做只读探测；区分不存在、拒绝访问和其他错误。读不到的位置同时进入覆盖清单。 |
+| Temp 自启动 | 展开环境变量并跟随符号链接/目录联接点后，目标落在系统或用户临时目录。 |
+| 白加黑 / 同目录 DLL | 读取 PE 导入表和延迟导入表；若同目录存在同名 DLL，报告遮蔽候选和签名状态。自动携带[15 项内置银狐/游蛇白加黑关注名单](dll-watchlist.md)，同目录出现名单内同名 PE 即告警（不要求出现在导入表），可用 `--watch-dll` 继续追加。与启动目标同签名者的有效 DLL、有效 Microsoft 签名的 VC++/UCRT 运行库按正常依赖省略；仅名称命中不代表恶意或已加载。 |
+| 计划任务 | 展示隐藏、高权限、重复触发器、脚本宿主、编码命令和目标路径。只对事实组合给出线索；Microsoft 内置任务基线会核验真实任务来源、动作组件位置和有效 Microsoft 签名（含系统目录 Catalog 签名），并解析 COM Handler 的组件；未通过核验的任务仍保留为候选。 |
+| Windows 根目录中的非系统可执行程序 | 只列出实际存在、角色为可执行程序且**直接位于 Windows 根目录**（`%SystemRoot%` 这一层，如 `C:\Windows\app.exe`）的非 Microsoft 系统签名目标。不包含 `System32`、`SysWOW64`、`WinSxS`、`Windows\Temp` 等子目录，也不把脚本、DLL/模块、命令、目录或缺失目标算进去。签名有效且签署者为 `Microsoft Corporation`、`Microsoft Windows`、`Microsoft Windows Publisher` 或 `Microsoft Windows Software Compatibility Publisher` 的系统基线（如 `C:\Windows\explorer.exe`）不列出；非 Microsoft 签名、未签名/无效/未知文件仍列出。桌面端和 CLI 均有筛选。 |
+
+## 规则目录
+
 | 规则 | 默认优先级 | 触发事实 | 关键限制 |
 |---|---|---|---|
 | `HUNTER-HIDDEN-001` | 高 | `path.hidden` | 目标文件自身带 Windows 隐藏/系统属性，或 Unix 目标名的点前缀时按高优先级线索处理。目录隐藏不参与。系统包/组件存储、登录环境点文件和 `--exclude-hidden` 路径会产生 `path.hidden_excluded` 信息事实而不触发本规则。高优先级不等于恶意确诊。 |
@@ -12,6 +25,12 @@
 | `HUNTER-DLL-002` | 中/高/低 | `dll.sibling(watched=true)`，内置名不要求 `imported` | 内置 15 项公开银狐/游蛇白加黑 DLL 名称，或 `--watch-dll` 追加名称。仅名称和同目录 PE 候选，不代表已加载或恶意；与启动目标同签名者或有效 Microsoft 签名的 VC++ 运行库不列入；剩余内置名全部签名为有效时降为低，启动 EXE 签名有效且内置同名 DLL 未签名/无效时为高。 |
 | `HUNTER-TASK-001` | 中/高 | 任务事实 + 路径事实的组合 | 见下文。只有真实来源和动作证据通过核验的 Microsoft Windows 内置任务、受信任 Microsoft 隐藏更新任务，才把隐藏+高权限按基线处理；强组合（编码命令、临时路径等）仍会触发。 |
 | `HUNTER-TASK-002` | 低 | `task.hidden` 且没有更强组合 | 不用于通过真实来源、动作组件位置和有效 Microsoft 签名核验的 `\Microsoft\Windows\...` 内置任务，以及满足作者、命名空间和动作证据的 Microsoft 隐藏更新任务。 |
+
+## 平台采集范围
+
+Windows 采集：HKLM/HKCU 的 Run、RunOnce、策略 Run 及 32/64 位视图；同一位置、值名和展开命令仅在视图间重复时合并为一条，并把 `metadata.registry.view` 记为 `64,32`。另外采集启动文件夹（解析 `.lnk` 目标）、Winlogon Shell/Userinit/Taskman、自动启动的 Win32 服务及 `ServiceDll`，以及任务计划程序任务。任务名统一为带前导反斜杠的路径，并记录真实来源（`task.source`、`task.source_relative`）；`rundll32`/`regsvr32` 的相对模块参数按宿主目录解析；COM Handler 的 `ClassId` 会只读解析注册表中的 `InprocServer32`/`LocalServer32` 组件并加入动作目标。任务 XML 按字节读取，识别 UTF-8（含 BOM）、UTF-16LE/UTF-16BE（含 BOM 或无 BOM）以及 XML 声明中的常见编码（如 Windows-1252、GBK）；只有确实无法解码或 XML 损坏的文件才保留 `scheduled-tasks` 覆盖缺口。普通用户无法列举 `System32\Tasks` 时，会回退到 `schtasks.exe /Query /XML` 枚举当前权限可见的任务，并保留“仍可能不完整”的说明；桌面端可通过原扫描按钮的 UAC 提权重试以读取更多任务。
+
+Linux 采集：系统与当前用户的 systemd 服务、定时器、socket/path 激活单元（读取 wants/requires 链接和 drop-in），XDG 自启动项，系统/用户 crontab 与 cron.d，rc.local，SysV `S*.d` 启动链接。仅采用只读文件访问，不执行发现的命令。
 
 ## 隐藏文件与排除范围
 

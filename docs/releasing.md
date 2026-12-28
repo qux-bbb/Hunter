@@ -4,6 +4,19 @@
 
 当前初始版本是 `0.1.0`。版本号、Git 标签和 GitHub Release 的改动必须先得到用户明确同意。打包脚本只读取 `Cargo.toml` 中的版本并生成压缩包/校验和，不修改版本、不创建标签、不推送、不创建 Release。
 
+## 本地构建与测试
+
+需要 Rust stable，以及 Windows 的 MSVC 构建工具或 Linux 的系统图形/字体开发库。依赖版本由 `Cargo.lock` 固定，GPUI Kit 固定为 `=1.0.0`，不启用实验性的 GPUI Fast 后端。
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p hunter-cli -p hunter-desktop
+```
+
+UI 交互测试位于 `crates/hunter-desktop/tests/ui.rs`，使用 GPUI Kit 的 `test-support` 在无头窗口中渲染真实组件、点击筛选、输入搜索并打开 AI 预览。打包使用下文对应平台的脚本，产物位于 `dist/`；脚本只构建压缩包和校验和，不会打标签或创建 GitHub Release。
+
 ## Windows 构建与便携包
 
 要求：Rust stable、MSVC 构建工具、系统 WebView 无关（桌面端不依赖 WebView）。
@@ -21,7 +34,7 @@
 
 解压目录可直接运行；脚本不写注册表、不创建服务、不创建快捷方式。GPUI 使用图形驱动，不需要安装应用运行时。运行时不需要 README、文档或图标源文件，因此这些文件不进入发布包。
 
-Windows 资源脚本 `crates/hunter-desktop/hunter.ico.rc` 把 `assets/hunter.ico` 嵌入 `hunter.exe`。图标由 `scripts/generate-icon.py` 使用 Pillow/numpy 本地生成；重建后应同步提交 `assets/`。Linux 窗口从 256px PNG 设置图标；Windows/Linux 可执行文件均已包含运行所需图标，README、文档、图标源文件和 `Cargo.lock` 只保留在源码仓库。
+Windows 资源脚本 `crates/hunter-desktop/hunter.ico.rc` 把 `assets/hunter.ico` 嵌入 `hunter.exe`。图标设计为深色圆角方块中的冰白 `H`、青色扫描桥与琥珀色聚焦透镜；由 `scripts/generate-icon.py` 使用 Pillow/numpy 本地生成，重建后应同步提交 `assets/`。Linux 窗口从 256px PNG 设置图标；Windows/Linux 可执行文件均已包含运行所需图标，README、文档、图标源文件和 `Cargo.lock` 只保留在源码仓库。
 
 ## Linux 构建与便携包
 
@@ -50,7 +63,7 @@ Linux 压缩包同样只包含 `hunter-cli`、`hunter`、`LICENSE` 和 `THIRD_PA
 3. 构建 release 二进制并调用对应平台的打包脚本；
 4. 上传 `dist/` 产物作为 workflow artifact（不会创建 GitHub Release）。
 
-当前工作区在 Windows 上生成并验证了压缩包。Linux 目标通过了纯 Rust 核心的交叉 `cargo check`；Linux 桌面/打包需要在 Linux 原生依赖上运行，由 CI 或 Linux 构建机完成。当前 Windows 构建机没有 Linux C 工具链和本地 Linux 发行版，因此本机没有生成 Linux 二进制的最终压缩包。
+Windows 与 Linux 的构建、测试和打包由 GitHub Actions 在两个原生 runner 上执行；本地构建需要对应的工具链与图形/字体开发依赖。
 
 ## 权限与覆盖
 
@@ -74,3 +87,4 @@ Linux 压缩包同样只包含 `hunter-cli`、`hunter`、`LICENSE` 和 `THIRD_PA
 - systemd 配置解析覆盖常见服务/定时器/激活单元与 drop-in，但不是完整 systemd 语义模拟器。
 - 旧 Linux 发行版使用非 systemd init、runit、OpenRC 时只检查 XDG/cron/rc.local/SysV 可见项，其他来源属于覆盖之外。
 - 目前不生成 ARM64、macOS 或其他 Linux 架构的产物。
+- 不包含完整磁盘查毒、内核驱动、WMI 事件订阅、进程内存、Linux 共享库劫持或跨时间基线比较。
