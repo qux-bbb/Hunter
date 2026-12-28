@@ -16,12 +16,12 @@
 
 - `hunter-cli.exe`：命令行程序；
 - `hunter.exe`：GPUI Kit 图形界面程序；
-- `assets\hunter-256.png`：README 展示图标；其余 SVG、PNG、ICO 源文件和图标生成脚本留在源码仓库，不随便携包分发；
-- `README.md`、`docs\`、`LICENSE`、`THIRD_PARTY_NOTICES.md`。
+- `LICENSE`：Hunter 的许可证文本；
+- `THIRD_PARTY_NOTICES.md`：第三方组件与许可证说明。
 
-解压目录可直接运行；脚本不写注册表、不创建服务、不创建快捷方式。GPUI 使用图形驱动，不需要安装应用运行时。
+解压目录可直接运行；脚本不写注册表、不创建服务、不创建快捷方式。GPUI 使用图形驱动，不需要安装应用运行时。运行时不需要 README、文档或图标源文件，因此这些文件不进入发布包。
 
-Windows 资源脚本 `crates/hunter-desktop/hunter.ico.rc` 把 `assets/hunter.ico` 嵌入 `hunter.exe`。图标由 `scripts/generate-icon.py` 使用 Pillow/numpy 本地生成；重建后应同步提交 `assets/`。Linux 窗口从 256px PNG 设置图标；Windows/Linux 可执行文件均已包含运行所需图标，便携包只额外保留 README 引用的 `hunter-256.png`，不再携带 `Cargo.lock` 或其余图标源文件。
+Windows 资源脚本 `crates/hunter-desktop/hunter.ico.rc` 把 `assets/hunter.ico` 嵌入 `hunter.exe`。图标由 `scripts/generate-icon.py` 使用 Pillow/numpy 本地生成；重建后应同步提交 `assets/`。Linux 窗口从 256px PNG 设置图标；Windows/Linux 可执行文件均已包含运行所需图标，README、文档、图标源文件和 `Cargo.lock` 只保留在源码仓库。
 
 ## Linux 构建与便携包
 
@@ -38,6 +38,8 @@ bash scripts/package-linux.sh -NoBuild   # 若脚本不带 -NoBuild，会先自�
 ```
 
 脚本生成本地 `dist/Hunter-0.1.0-linux-x64.tar.gz` 和 SHA-256 校验和。需要 `x86_64` 架构和常见的 X11/Wayland、Vulkan/OpenGL、字体与桌面运行库；不同发行版的包名不同，这里不包含系统库。解压后可直接运行两个程序，不需要 root 安装，也不需要 systemd 服务。
+
+Linux 压缩包同样只包含 `hunter-cli`、`hunter`、`LICENSE` 和 `THIRD_PARTY_NOTICES.md`。
 
 ## 自动化矩阵
 

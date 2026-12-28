@@ -18,4 +18,4 @@ Hunter 使用 Rust 生态组件。完整依赖版本与传递关系固定在仓�
 
 GPUI Kit 及其组件按 Apache-2.0 分发；GPUI 由 Zed Industries 开发，GPUI Kit 由 Longbridge 开发。图标来自 Lucide/Isocons 等上游，具体署名随 `gpui-kit-assets` 资源分发。Hunter 不修改这些组件的许可证，也不把第三方代码声明为自有代码。
 
-发布包只包含 Hunter 的二进制和本说明；如发布政策要求完整许可证文本，请从固定的 Cargo registry 源码或构建产物中收集各依赖的 LICENSE/NOTICE。上游 GPUI Kit 项目页：<https://gpui-kit.com>。
+发布包只包含 Hunter 的二进制、`LICENSE` 和本说明；如发布政策要求完整许可证文本，请从固定的 Cargo registry 源码或构建产物中收集各依赖的 LICENSE/NOTICE。上游 GPUI Kit 项目页：<https://gpui-kit.com>。
