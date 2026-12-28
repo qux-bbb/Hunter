@@ -8,6 +8,8 @@ pub enum CategoryFilter {
     All,
     Findings,
     High,
+    Medium,
+    Low,
     Hidden,
     Temp,
     AccessDenied,
@@ -21,6 +23,8 @@ impl CategoryFilter {
         Self::All,
         Self::Findings,
         Self::High,
+        Self::Medium,
+        Self::Low,
         Self::Hidden,
         Self::Temp,
         Self::AccessDenied,
@@ -34,6 +38,8 @@ impl CategoryFilter {
             Self::All => "全部",
             Self::Findings => "有线索",
             Self::High => "高优先级",
+            Self::Medium => "中优先级",
+            Self::Low => "低优先级",
             Self::Hidden => "隐藏",
             Self::Temp => "临时目录",
             Self::AccessDenied => "拒绝访问",
@@ -48,6 +54,8 @@ impl CategoryFilter {
             Self::All => "all",
             Self::Findings => "findings",
             Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
             Self::Hidden => "hidden",
             Self::Temp => "temp",
             Self::AccessDenied => "access_denied",
@@ -236,6 +244,12 @@ fn matches_category(report: &ScanReport, entry: &StartupEntry, filter: CategoryF
         CategoryFilter::High => report
             .findings_for(&entry.id)
             .any(|finding| finding.severity == Severity::High),
+        CategoryFilter::Medium => report
+            .findings_for(&entry.id)
+            .any(|finding| finding.severity == Severity::Medium),
+        CategoryFilter::Low => report
+            .findings_for(&entry.id)
+            .any(|finding| finding.severity == Severity::Low),
         CategoryFilter::Hidden => report.entry_flag(&entry.id, "path.hidden"),
         CategoryFilter::Temp => report.entry_flag(&entry.id, "path.temp"),
         CategoryFilter::AccessDenied => report.entry_flag(&entry.id, "path.denied"),

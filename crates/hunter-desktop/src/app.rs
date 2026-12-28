@@ -22,6 +22,8 @@ use crate::view_model::{
     initial_selection, report_markdown,
 };
 
+const COMMAND_PREVIEW_CHARS: usize = 240;
+
 #[cfg(windows)]
 const SCAN_ADMIN_HINT: &str = "扫描需要管理员权限";
 #[cfg(windows)]
@@ -201,8 +203,10 @@ enum AiStatus {
 
 pub struct HunterApp {
     report: Option<ScanReport>,
+    app_focus: FocusHandle,
     detail_focus: FocusHandle,
     ai_focus: FocusHandle,
+    list_scroll: UniformListScrollHandle,
     scan_state: ScanState,
     scan_generation: u64,
     scan_cancel: Arc<AtomicBool>,
@@ -214,6 +218,10 @@ pub struct HunterApp {
     import_path: Entity<InputState>,
     last_report_path: Option<PathBuf>,
     last_export_dir: Option<PathBuf>,
+    coverage_expanded: bool,
+    findings_expanded: bool,
+    facts_expanded: bool,
+    command_expanded: bool,
     show_import: bool,
     ai_open: bool,
     endpoint_input: Entity<InputState>,
@@ -238,8 +246,10 @@ impl HunterApp {
     ) -> Self {
         let mut app = Self {
             report: None,
+            app_focus: cx.focus_handle(),
             detail_focus: cx.focus_handle(),
             ai_focus: cx.focus_handle(),
+            list_scroll: UniformListScrollHandle::new(),
             scan_state: ScanState::Idle,
             scan_generation: 0,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -248,12 +258,17 @@ impl HunterApp {
             source_filter: SourceFilter::All,
             scope_filter: ScopeFilter::All,
             search: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("搜索名称、路径、命令、规则或编号")
+                InputState::new(window, cx)
+                    .placeholder("搜索名称、路径、命令、规则或编号（Ctrl+F）")
             }),
             import_path: cx
                 .new(|cx| InputState::new(window, cx).placeholder("要打开的 Hunter JSON 报告路径")),
             last_report_path: None,
             last_export_dir: None,
+            coverage_expanded: false,
+            findings_expanded: true,
+            facts_expanded: false,
+            command_expanded: false,
             show_import: false,
             ai_open: false,
             endpoint_input: cx.new(|cx| {
@@ -325,6 +340,7 @@ impl HunterApp {
             app.scan_state = ScanState::Ready;
             app.message = "已打开本地报告。内容是当时扫描的快照；重新扫描才会读取当前系统。".into();
         }
+        window.focus(&app.app_focus, cx);
         app
     }
 
@@ -356,6 +372,10 @@ impl HunterApp {
                 this.selected = initial_selection(&report);
                 this.report = Some(report);
                 this.last_report_path = None;
+                this.coverage_expanded = false;
+                this.findings_expanded = true;
+                this.facts_expanded = false;
+                this.command_expanded = false;
                 this.scan_state = ScanState::Ready;
                 this.message = format!(
                     "扫描完成：{} 个启动项。只读检查，未改动系统。",
@@ -369,6 +389,10 @@ impl HunterApp {
     }
 
     fn on_rescan(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.begin_rescan(cx);
+    }
+
+    fn begin_rescan(&mut self, cx: &mut Context<Self>) {
         if matches!(self.scan_state, ScanState::Scanning) {
             return;
         }
@@ -425,6 +449,173 @@ impl HunterApp {
         cx.notify();
     }
 
+    fn select_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        self.ai_preview = None;
+        self.command_expanded = false;
+        self.facts_expanded = false;
+        self.findings_expanded = true;
+        window.focus(&self.app_focus, cx);
+        cx.notify();
+    }
+
+    fn on_toggle_coverage(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.coverage_expanded = !self.coverage_expanded;
+        cx.notify();
+    }
+
+    fn on_toggle_findings(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.findings_expanded = !self.findings_expanded;
+        cx.notify();
+    }
+
+    fn on_toggle_facts(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.facts_expanded = !self.facts_expanded;
+        cx.notify();
+    }
+
+    fn on_toggle_command(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.command_expanded = !self.command_expanded;
+        cx.notify();
+    }
+
+    fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.search,
+            &self.import_path,
+            &self.endpoint_input,
+            &self.model_input,
+            &self.key_input,
+            &self.question_input,
+        ]
+        .into_iter()
+        .any(|input| {
+            input
+                .read(cx)
+                .presentation()
+                .focus_handle()
+                .is_focused(window)
+        })
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.to_ascii_lowercase();
+        let primary = keystroke.modifiers.control || keystroke.modifiers.platform;
+        let plain_modifiers = !keystroke.modifiers.control
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.alt;
+
+        if primary && !keystroke.modifiers.alt {
+            if key == "f" {
+                self.search.update(cx, |state, cx| state.focus(window, cx));
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if !event.is_held {
+                match key.as_str() {
+                    "o" => {
+                        self.begin_open_report_picker(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "e" => {
+                        self.begin_export(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "r" => {
+                        self.begin_rescan(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if key == "f5" && plain_modifiers {
+            if !event.is_held {
+                self.begin_rescan(cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if key == "escape" && plain_modifiers && !keystroke.modifiers.shift {
+            if self.ai_open {
+                self.ai_open = false;
+                window.focus(&self.app_focus, cx);
+                cx.notify();
+                window.prevent_default();
+                cx.stop_propagation();
+            } else if self.show_import {
+                self.show_import = false;
+                window.focus(&self.app_focus, cx);
+                cx.notify();
+                window.prevent_default();
+                cx.stop_propagation();
+            } else if !self.search.read(cx).value().is_empty() {
+                self.search
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                window.focus(&self.app_focus, cx);
+                cx.notify();
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if !matches!(key.as_str(), "up" | "down")
+            || !plain_modifiers
+            || keystroke.modifiers.shift
+            || self.any_text_input_focused(window, cx)
+        {
+            return;
+        }
+        let query = self.search.read(cx).value().to_string();
+        let rows = self
+            .report
+            .as_ref()
+            .map(|report| {
+                build_rows(
+                    report,
+                    self.category,
+                    self.source_filter,
+                    self.scope_filter,
+                    &query,
+                )
+            })
+            .unwrap_or_default();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .as_deref()
+            .and_then(|selected| rows.iter().position(|row| row.id == selected));
+        let next = match (key.as_str(), current) {
+            ("down", Some(index)) if index + 1 < rows.len() => Some(index + 1),
+            ("down", None) => Some(0),
+            ("up", Some(index)) if index > 0 => Some(index - 1),
+            ("up", None) => Some(rows.len() - 1),
+            _ => None,
+        };
+        if let Some(next) = next {
+            let id = rows[next].id.clone();
+            self.select_entry(id, window, cx);
+            self.list_scroll
+                .scroll_to_item(next, ScrollStrategy::Nearest);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
     fn select_source(&mut self, source: SourceFilter, cx: &mut Context<Self>) {
         self.source_filter = source;
         self.ai_preview = None;
@@ -443,15 +634,17 @@ impl HunterApp {
             cx.notify();
             return;
         }
+        self.begin_open_report_picker(cx);
+    }
+
+    fn begin_open_report_picker(&mut self, cx: &mut Context<Self>) {
         self.show_import = true;
         cx.notify();
         self.prompt_open_report(cx);
     }
 
     fn on_choose_report(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_import = true;
-        cx.notify();
-        self.prompt_open_report(cx);
+        self.begin_open_report_picker(cx);
     }
 
     fn prompt_open_report(&mut self, cx: &mut Context<Self>) {
@@ -532,6 +725,10 @@ impl HunterApp {
                 self.show_import = false;
                 self.last_report_path =
                     Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
+                self.coverage_expanded = false;
+                self.findings_expanded = true;
+                self.facts_expanded = false;
+                self.command_expanded = false;
                 self.message = format!(
                     "已打开报告 {}。它是本地快照，不会随系统变化；重新扫描会读取当前系统。",
                     path.display()
@@ -546,6 +743,10 @@ impl HunterApp {
     }
 
     fn on_export(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.begin_export(cx);
+    }
+
+    fn begin_export(&mut self, cx: &mut Context<Self>) {
         if self.report.is_none() {
             self.message = "没有可导出的报告。请先扫描或打开报告。".into();
             cx.notify();
@@ -812,12 +1013,12 @@ impl HunterApp {
         label: &'static str,
         active: bool,
         cx: &mut Context<Self>,
-        handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
         let mut button = Button::new(SharedString::from(format!("chip-{group}-{key}")))
             .label(label)
             .small()
-            .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| handler(this, window, cx)));
         if active {
             button = button.primary();
         } else {
@@ -876,6 +1077,9 @@ impl Render for HunterApp {
         let _ = ensure_visible_selection(&mut self.selected, &rows);
         if previous_selection != self.selected {
             self.ai_preview = None;
+            self.command_expanded = false;
+            self.facts_expanded = false;
+            self.findings_expanded = true;
         }
         let detail: Option<DetailView> = self.report.as_ref().and_then(|report| {
             self.selected
@@ -885,6 +1089,8 @@ impl Render for HunterApp {
 
         let mut root = div()
             .id("hunter-root")
+            .track_focus(&self.app_focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
             .flex_col()
@@ -903,7 +1109,7 @@ impl Render for HunterApp {
             root = root.child(self.render_export_bar(directory, cx, p));
         }
         if let Some(report) = &self.report {
-            root = root.child(self.render_stats(report, p));
+            root = root.child(self.render_stats(report, cx, p));
         }
         root = root.child(self.render_filters(cx, p));
         if self.show_import {
@@ -919,15 +1125,27 @@ impl Render for HunterApp {
             .min_h(px(0.))
             .w_full()
             .flex()
+            .relative()
             .role(Role::Group)
             .aria_label("main-body")
             .child(list)
             .child(div().w(px(1.)).h_full().bg(p.border))
             .child(detail);
         if self.ai_open {
-            body = body
-                .child(div().w(px(1.)).h_full().bg(p.border))
-                .child(self.render_ai_panel(cx, p));
+            body = body.child(
+                div()
+                    .id("ai-overlay")
+                    .test_support()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(390.))
+                    .h_full()
+                    .occlude()
+                    .border_l_1()
+                    .border_color(p.border)
+                    .child(self.render_ai_panel(cx, p)),
+            );
         }
         root = root.child(body);
         root = root.child(self.render_status_bar(p));
@@ -937,10 +1155,12 @@ impl Render for HunterApp {
 
 impl HunterApp {
     fn render_report_bar(&self, report_path: &Path, cx: &mut Context<Self>, p: Palette) -> Div {
+        let mono = cx.theme().mono_font_family.clone();
         div()
             .mx_5()
-            .mb_2()
-            .p_3()
+            .mb_1()
+            .px_3()
+            .py_2()
             .rounded_lg()
             .bg(p.panel_alt)
             .border_1()
@@ -961,28 +1181,33 @@ impl HunterApp {
                     .min_w(px(0.))
                     .text_xs()
                     .text_color(p.text)
+                    .font_family(mono)
                     .truncate()
                     .child(SharedString::from(report_path.display().to_string())),
             )
             .child(
                 Button::new("open-report-folder")
                     .primary()
+                    .small()
                     .label("打开所在文件夹")
                     .on_click(cx.listener(Self::on_open_report_folder)),
             )
             .child(
                 Button::new("dismiss-report-bar")
                     .ghost()
+                    .small()
                     .label("关闭")
                     .on_click(cx.listener(Self::on_dismiss_report_bar)),
             )
     }
 
     fn render_export_bar(&self, directory: &Path, cx: &mut Context<Self>, p: Palette) -> Div {
+        let mono = cx.theme().mono_font_family.clone();
         div()
             .mx_5()
-            .mb_2()
-            .p_3()
+            .mb_1()
+            .px_3()
+            .py_2()
             .rounded_lg()
             .bg(p.panel_alt)
             .border_1()
@@ -1003,18 +1228,21 @@ impl HunterApp {
                     .min_w(px(0.))
                     .text_xs()
                     .text_color(p.text)
+                    .font_family(mono)
                     .truncate()
                     .child(SharedString::from(directory.display().to_string())),
             )
             .child(
                 Button::new("open-export-folder")
                     .primary()
+                    .small()
                     .label("打开文件夹")
                     .on_click(cx.listener(Self::on_open_export_folder)),
             )
             .child(
                 Button::new("dismiss-export-bar")
                     .ghost()
+                    .small()
                     .label("关闭")
                     .on_click(cx.listener(Self::on_dismiss_export_bar)),
             )
@@ -1026,7 +1254,7 @@ impl HunterApp {
             .test_support()
             .w_full()
             .px_5()
-            .py_2()
+            .py_1()
             .flex()
             .items_center()
             .gap_3()
@@ -1080,10 +1308,10 @@ impl HunterApp {
         let left = div()
             .flex()
             .items_center()
-            .gap_3()
-            .child(img(embedded_icon()).size(px(58.)).flex_none())
+            .gap_2()
+            .child(img(embedded_icon()).size(px(44.)).flex_none())
             .child(identity);
-        let mut actions = div().flex().items_center().gap_2();
+        let mut actions = div().flex().items_center().gap_1();
         #[cfg(windows)]
         {
             actions = actions.child(
@@ -1102,6 +1330,7 @@ impl HunterApp {
                 "start-scan"
             })
             .primary()
+            .small()
             .loading(scanning)
             .label(if scanning {
                 "扫描中…"
@@ -1110,11 +1339,13 @@ impl HunterApp {
             } else {
                 "开始扫描"
             })
+            .tooltip("扫描当前系统（重新扫描时使用 F5 / Ctrl+R）")
             .on_click(cx.listener(Self::on_rescan)),
         );
         if scanning {
             actions = actions.child(
                 Button::new("cancel-scan")
+                    .small()
                     .label("取消扫描")
                     .on_click(cx.listener(Self::on_cancel_scan)),
             );
@@ -1123,29 +1354,35 @@ impl HunterApp {
             .child(
                 Button::new("open-report")
                     .ghost()
-                    .label("打开报告…")
+                    .small()
+                    .label("打开报告")
+                    .tooltip("打开已有 Hunter JSON 报告（Ctrl+O）")
                     .on_click(cx.listener(Self::on_toggle_import)),
             )
             .child(
                 Button::new("export")
                     .ghost()
-                    .label("导出 JSON + Markdown")
+                    .small()
+                    .label("导出")
+                    .tooltip("导出 JSON 与 Markdown（Ctrl+E）")
                     .on_click(cx.listener(Self::on_export)),
             )
             .child(
                 Button::new("toggle-ai")
                     .ghost()
+                    .small()
                     .label(if self.ai_open {
-                        "收起 AI 助手"
+                        "收起 AI"
                     } else {
-                        "AI 助手（可选）"
+                        "AI 助手"
                     })
+                    .tooltip("AI 助手覆盖在详情右侧，不挤压列表；内容不会自动发送")
                     .on_click(cx.listener(Self::on_toggle_ai)),
             );
         div()
             .w_full()
             .px_5()
-            .py_3()
+            .py_2()
             .flex()
             .items_center()
             .justify_between()
@@ -1157,11 +1394,19 @@ impl HunterApp {
             .child(actions)
     }
 
-    fn stat(&self, label: &'static str, value: usize, accent: Rgba, p: Palette) -> Div {
-        div()
+    fn stat(
+        &self,
+        label: &'static str,
+        value: usize,
+        accent: Rgba,
+        p: Palette,
+        filter: Option<CategoryFilter>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let card = div()
             .flex_1()
             .min_w(px(0.))
-            .p_3()
+            .p_2()
             .rounded_lg()
             .border_1()
             .border_color(p.border)
@@ -1172,14 +1417,28 @@ impl HunterApp {
             .child(div().text_xs().text_color(p.muted).child(label))
             .child(
                 div()
-                    .text_xl()
+                    .text_lg()
                     .font_weight(FontWeight::BOLD)
                     .text_color(accent)
                     .child(SharedString::from(value.to_string())),
-            )
+            );
+        if let Some(filter) = filter {
+            return card
+                .id(SharedString::from(format!("stat-{}", filter.key())))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("按{label}筛选")))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_category(filter, cx);
+                    window.focus(&this.app_focus, cx);
+                }))
+                .into_any_element();
+        }
+        card.into_any_element()
     }
 
-    fn render_stats(&self, report: &ScanReport, p: Palette) -> Div {
+    fn render_stats(&self, report: &ScanReport, cx: &mut Context<Self>, p: Palette) -> Div {
         let high = report
             .findings
             .iter()
@@ -1190,29 +1449,53 @@ impl HunterApp {
             .iter()
             .filter(|finding| finding.severity == Severity::Medium)
             .count();
+        let low = report
+            .findings
+            .iter()
+            .filter(|finding| finding.severity == Severity::Low)
+            .count();
         let gaps: Vec<_> = report
             .coverage
             .iter()
             .filter(|coverage| coverage.status != CoverageStatus::Complete)
             .collect();
-        let row = div()
+        let mut row = div()
             .w_full()
             .px_5()
-            .pt_3()
+            .pt_2()
             .flex()
             .gap_2()
-            .child(self.stat("启动项", report.summary.entries, p.text, p))
+            .child(self.stat(
+                "启动项",
+                report.summary.entries,
+                p.text,
+                p,
+                Some(CategoryFilter::All),
+                cx,
+            ))
             .child(self.stat(
                 "高优先级",
                 high,
                 if high > 0 { p.high_fg } else { p.muted },
                 p,
+                Some(CategoryFilter::High),
+                cx,
             ))
             .child(self.stat(
                 "中优先级",
                 medium,
                 if medium > 0 { p.medium_fg } else { p.muted },
                 p,
+                Some(CategoryFilter::Medium),
+                cx,
+            ))
+            .child(self.stat(
+                "低优先级",
+                low,
+                if low > 0 { p.low_fg } else { p.muted },
+                p,
+                Some(CategoryFilter::Low),
+                cx,
             ))
             .child(self.stat(
                 "覆盖缺口",
@@ -1223,13 +1506,20 @@ impl HunterApp {
                     p.medium_fg
                 },
                 p,
-            ))
-            .child(self.stat(
+                None,
+                cx,
+            ));
+        if report.platform.eq_ignore_ascii_case("windows") {
+            row = row.child(self.stat(
                 "Windows 根目录非系统程序",
                 report.summary.windows_dir_entries,
                 p.accent,
                 p,
+                Some(CategoryFilter::WindowsDir),
+                cx,
             ));
+        }
+        let mut content = div().flex().flex_col().child(row);
         if !gaps.is_empty() {
             let note = gaps
                 .iter()
@@ -1244,26 +1534,70 @@ impl HunterApp {
                 })
                 .collect::<Vec<_>>()
                 .join("  •  ");
-            let banner = div()
+            let mut banner = div()
                 .mx_5()
-                .mt_2()
+                .mt_1()
                 .px_3()
-                .py_2()
+                .py_1()
                 .rounded_md()
                 .bg(p.warn_bg)
                 .text_color(p.warn_fg)
                 .text_xs()
-                .child(SharedString::from(format!(
-                    "覆盖不完整：{note}{}",
-                    if gaps.len() > 2 {
-                        "（还有更多来源，详见 CLI 报告）"
-                    } else {
-                        ""
-                    }
-                )));
-            return div().flex().flex_col().child(row).child(banner);
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(SharedString::from(format!(
+                                    "覆盖不完整：{note}{}",
+                                    if gaps.len() > 2 {
+                                        "（还有更多来源，详见完整详情）"
+                                    } else {
+                                        ""
+                                    }
+                                ))),
+                        )
+                        .child(
+                            Button::new("toggle-coverage")
+                                .small()
+                                .ghost()
+                                .label(if self.coverage_expanded {
+                                    "收起"
+                                } else {
+                                    "查看详情"
+                                })
+                                .on_click(cx.listener(Self::on_toggle_coverage)),
+                        ),
+                );
+            if self.coverage_expanded {
+                for (index, coverage) in gaps.iter().enumerate() {
+                    banner = banner.child(
+                        div()
+                            .id(format!("coverage-detail-{index}"))
+                            .test_support()
+                            .child(SelectableText::new(
+                                format!("coverage-detail-{index}-text"),
+                                SharedString::from(format!(
+                                    "{} {}（已检查 {} 项）：{}",
+                                    coverage.status.label(),
+                                    coverage.source,
+                                    coverage.checked,
+                                    coverage.note
+                                )),
+                            )),
+                    );
+                }
+            }
+            content = content.child(banner);
         }
-        div().flex().flex_col().child(row)
+        content
     }
 
     fn render_filters(&self, cx: &mut Context<Self>, _p: Palette) -> Div {
@@ -1276,7 +1610,10 @@ impl HunterApp {
                 category.label(),
                 active,
                 cx,
-                move |this, cx| this.select_category(*category, cx),
+                move |this, window, cx| {
+                    this.select_category(*category, cx);
+                    window.focus(&this.app_focus, cx);
+                },
             ));
         }
         let mut sources = div().flex().items_center().gap_1();
@@ -1288,7 +1625,10 @@ impl HunterApp {
                 source.label(),
                 active,
                 cx,
-                move |this, cx| this.select_source(*source, cx),
+                move |this, window, cx| {
+                    this.select_source(*source, cx);
+                    window.focus(&this.app_focus, cx);
+                },
             ));
         }
         let mut scopes = div().flex().items_center().gap_1();
@@ -1300,16 +1640,19 @@ impl HunterApp {
                 scope.label(),
                 active,
                 cx,
-                move |this, cx| this.select_scope(*scope, cx),
+                move |this, window, cx| {
+                    this.select_scope(*scope, cx);
+                    window.focus(&this.app_focus, cx);
+                },
             ));
         }
         div()
             .w_full()
             .px_5()
-            .py_3()
+            .py_2()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .child(
                 div()
                     .flex()
@@ -1329,8 +1672,9 @@ impl HunterApp {
     fn render_import_bar(&self, cx: &mut Context<Self>, p: Palette) -> Div {
         div()
             .mx_5()
-            .mb_2()
-            .p_3()
+            .mb_1()
+            .px_3()
+            .py_2()
             .rounded_lg()
             .bg(p.panel_alt)
             .border_1()
@@ -1355,11 +1699,13 @@ impl HunterApp {
             .child(
                 Button::new("choose-report")
                     .primary()
+                    .small()
                     .label("选择报告文件…")
                     .on_click(cx.listener(Self::on_choose_report)),
             )
             .child(
                 Button::new("load-report")
+                    .small()
                     .label("读取路径")
                     .on_click(cx.listener(Self::on_open_report)),
             )
@@ -1435,12 +1781,10 @@ impl HunterApp {
                                 .truncate()
                                 .child(SharedString::from(meta)),
                         )
-                        .on_click(move |_, _window, cx| {
+                        .on_click(move |_, window, cx| {
                             let id = target.clone();
                             let _ = weak.update(cx, |this, cx| {
-                                this.selected = Some(id);
-                                this.ai_preview = None;
-                                cx.notify();
+                                this.select_entry(id, window, cx);
                             });
                         })
                         .test_support()
@@ -1448,6 +1792,7 @@ impl HunterApp {
                 })
                 .collect()
         })
+        .track_scroll(&self.list_scroll)
         .w_full()
         .h_full();
         let list_area = if count == 0 {
@@ -1514,30 +1859,46 @@ impl HunterApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
         let mut panel = div()
-            .id("detail-scroll")
+            .id("detail-pane")
             .track_focus(&self.detail_focus)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_detail_mouse_down))
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .overflow_y_scroll()
             .bg(p.bg)
-            .p_5()
+            .flex()
+            .flex_col();
+        let Some(detail) = detail else {
+            return panel.child(
+                div()
+                    .id("detail-scroll")
+                    .test_support()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .p_5()
+                    .child(div().mt_8().text_color(p.muted).child(SelectableText::new(
+                        "detail-empty",
+                        if has_report {
+                            "选择左侧启动项查看原始配置、事实依据和排查建议。"
+                        } else {
+                            DETAIL_EMPTY_SCAN_PROMPT
+                        },
+                    ))),
+            );
+        };
+        let mut header = div()
+            .w_full()
+            .px_5()
+            .pt_4()
+            .pb_3()
             .flex()
             .flex_col()
-            .gap_3();
-        let Some(detail) = detail else {
-            return panel.child(div().mt_8().text_color(p.muted).child(SelectableText::new(
-                "detail-empty",
-                if has_report {
-                    "选择左侧启动项查看原始配置、事实依据和排查建议。"
-                } else {
-                    DETAIL_EMPTY_SCAN_PROMPT
-                },
-            )));
-        };
-        panel = panel
+            .gap_2()
+            .border_b_1()
+            .border_color(p.border)
             .child(
                 div()
                     .flex()
@@ -1565,20 +1926,52 @@ impl HunterApp {
             )
             .child(
                 div()
+                    .id(format!("detail-{}-name", detail.id))
+                    .test_support()
                     .text_xl()
                     .font_weight(FontWeight::BOLD)
                     .child(SelectableText::new(
-                        format!("detail-{}-name", detail.id),
+                        format!("detail-{}-name-text", detail.id),
                         clean(&detail.name),
                     )),
             );
         if !detail.description.is_empty() {
-            panel = panel.child(div().text_color(p.muted).child(SelectableText::new(
+            header = header.child(div().text_color(p.muted).child(SelectableText::new(
                 format!("detail-{}-description", detail.id),
                 clean(&detail.description),
             )));
         }
-        panel = panel.child(
+        panel = panel.child(header);
+        let mut body = div()
+            .id("detail-scroll")
+            .test_support()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_y_scroll()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3();
+        let command_is_long = detail.command.chars().count() > COMMAND_PREVIEW_CHARS;
+        let command_preview = if command_is_long && !self.command_expanded {
+            shorten(&detail.command, COMMAND_PREVIEW_CHARS)
+        } else {
+            detail.command.clone()
+        };
+        let command_action = command_is_long.then(|| {
+            Button::new("toggle-command")
+                .small()
+                .ghost()
+                .label(if self.command_expanded {
+                    "收起命令"
+                } else {
+                    "展开完整命令"
+                })
+                .on_click(cx.listener(Self::on_toggle_command))
+                .into_any_element()
+        });
+        body = body.child(
             div()
                 .rounded_lg()
                 .bg(p.panel)
@@ -1602,17 +1995,20 @@ impl HunterApp {
                     p,
                     &format!("copy-detail-{}-origin", detail.id),
                     true,
+                    Some(&mono),
                 ))
-                .child(kv(
+                .child(kv_with_action(
                     "启动命令",
                     if detail.command.is_empty() {
                         "（无直接命令行；见启动对象）"
                     } else {
-                        &detail.command
+                        &command_preview
                     },
                     p,
                     &format!("copy-detail-{}-command", detail.id),
-                    !detail.command.is_empty(),
+                    (!detail.command.is_empty()).then_some(detail.command.as_str()),
+                    Some(&mono),
+                    command_action,
                 )),
         );
         if !detail.metadata.is_empty() {
@@ -1624,9 +2020,10 @@ impl HunterApp {
                     p,
                     &format!("copy-detail-{}-meta-{key}", detail.id),
                     true,
+                    Some(&mono),
                 ));
             }
-            panel = panel.child(
+            body = body.child(
                 div()
                     .rounded_lg()
                     .bg(p.panel)
@@ -1645,15 +2042,33 @@ impl HunterApp {
             );
         }
         if !detail.findings.is_empty() {
-            panel = panel.child(section_title(
-                "规则线索与人工核对",
-                &format!("detail-{}-findings-title", detail.id),
-                p,
-            ));
-            for (finding_index, finding) in detail.findings.iter().enumerate() {
-                let finding_prefix = format!("detail-{}-finding-{finding_index}", detail.id);
-                let mut card =
-                    div()
+            let findings_header = div()
+                .mt_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(section_title(
+                    &format!("规则线索与人工核对（{}）", detail.findings.len()),
+                    &format!("detail-{}-findings-title", detail.id),
+                    p,
+                ))
+                .child(
+                    Button::new("toggle-findings")
+                        .small()
+                        .ghost()
+                        .label(if self.findings_expanded {
+                            "收起线索"
+                        } else {
+                            "展开线索"
+                        })
+                        .on_click(cx.listener(Self::on_toggle_findings)),
+                );
+            body = body.child(findings_header);
+            if self.findings_expanded {
+                for (finding_index, finding) in detail.findings.iter().enumerate() {
+                    let finding_prefix = format!("detail-{}-finding-{finding_index}", detail.id);
+                    let mut card = div()
                         .rounded_lg()
                         .bg(p.panel)
                         .border_1()
@@ -1672,15 +2087,19 @@ impl HunterApp {
                                     format!("{finding_prefix}-severity"),
                                     p,
                                 ))
-                                .child(div().text_xs().text_color(p.muted).child(
-                                    SelectableText::new(
-                                        format!("{finding_prefix}-id"),
-                                        SharedString::from(format!(
-                                            "{} · {}",
-                                            finding.id, finding.rule_id
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .font_family(mono.clone())
+                                        .child(SelectableText::new(
+                                            format!("{finding_prefix}-id"),
+                                            SharedString::from(format!(
+                                                "{} · {}",
+                                                finding.id, finding.rule_id
+                                            )),
                                         )),
-                                    ),
-                                ))
+                                )
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(
                                     SelectableText::new(
                                         format!("{finding_prefix}-title"),
@@ -1688,100 +2107,153 @@ impl HunterApp {
                                     ),
                                 )),
                         )
-                        .child(div().child(SelectableText::new(
-                            format!("{finding_prefix}-summary"),
-                            clean(&finding.summary),
-                        )))
+                        .child(
+                            div()
+                                .id(format!("{finding_prefix}-summary"))
+                                .test_support()
+                                .child(SelectableText::new(
+                                    format!("{finding_prefix}-summary-text"),
+                                    clean(&finding.summary),
+                                )),
+                        )
                         .child(div().text_color(p.muted).child(SelectableText::new(
                             format!("{finding_prefix}-explanation"),
                             clean(&finding.explanation),
                         )));
-                if !finding.benign.is_empty() {
-                    card = card.child(labelled_list(
-                        "也可能是正常行为",
-                        &finding.benign,
-                        p,
-                        &format!("{finding_prefix}-benign"),
-                    ));
+                    if !finding.benign.is_empty() {
+                        card = card.child(labelled_list(
+                            "也可能是正常行为",
+                            &finding.benign,
+                            p,
+                            &format!("{finding_prefix}-benign"),
+                        ));
+                    }
+                    if !finding.next_steps.is_empty() {
+                        card = card.child(labelled_list(
+                            "建议的人工核对步骤",
+                            &finding.next_steps,
+                            p,
+                            &format!("{finding_prefix}-next"),
+                        ));
+                    }
+                    body = body.child(card);
                 }
-                if !finding.next_steps.is_empty() {
-                    card = card.child(labelled_list(
-                        "建议的人工核对步骤",
-                        &finding.next_steps,
-                        p,
-                        &format!("{finding_prefix}-next"),
-                    ));
-                }
-                panel = panel.child(card);
             }
         }
-        panel = panel.child(section_title(
-            &format!("事实与证据（{}）", detail.facts.len()),
-            &format!("detail-{}-facts-title", detail.id),
-            p,
-        ));
+        let mut facts_header = div()
+            .mt_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(section_title(
+                &format!("事实与证据（{}）", detail.facts.len()),
+                &format!("detail-{}-facts-title", detail.id),
+                p,
+            ));
+        if !detail.facts.is_empty() {
+            facts_header = facts_header.child(
+                Button::new("toggle-facts")
+                    .small()
+                    .ghost()
+                    .label(if self.facts_expanded {
+                        "收起事实"
+                    } else {
+                        "展开事实"
+                    })
+                    .on_click(cx.listener(Self::on_toggle_facts)),
+            );
+        }
+        body = body.child(facts_header);
         if detail.facts.is_empty() {
-            panel = panel.child(div().text_color(p.muted).child(SelectableText::new(
+            body = body.child(div().text_color(p.muted).child(SelectableText::new(
                 format!("detail-{}-facts-empty", detail.id),
                 "这个条目没有附加事实。",
             )));
-        }
-        for (fact_index, fact) in detail.facts.iter().enumerate() {
-            let fact_prefix = format!("detail-{}-fact-{fact_index}", detail.id);
-            let card = div()
-                .rounded_md()
-                .bg(p.panel)
-                .border_1()
-                .border_color(p.border)
-                .px_3()
-                .py_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.accent)
-                                .child(SelectableText::new(
-                                    format!("{fact_prefix}-id"),
-                                    clean(&fact.id),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child(SelectableText::new(
-                                    format!("{fact_prefix}-kind"),
-                                    clean(&fact.kind),
-                                )),
-                        ),
-                )
-                .child(div().child(SelectableText::new(
-                    format!("{fact_prefix}-summary"),
-                    clean(&fact.summary),
-                )))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child(SelectableText::new(
-                            format!("{fact_prefix}-evidence"),
-                            SharedString::from(format!("依据：{}", fact.evidence)),
+        } else if !self.facts_expanded {
+            body = body.child(
+                div()
+                    .id("facts-collapsed")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(SelectableText::new(
+                        format!("detail-{}-facts-collapsed", detail.id),
+                        SharedString::from(format!(
+                            "已收起 {} 条事实与证据；点击“展开事实”查看依据。",
+                            detail.facts.len()
                         )),
-                );
-            if fact.kind == "pe.imports" {
-                // Import names are folded into the summary for other rules;
-                // keep the fact card compact instead of flooding the panel.
+                    )),
+            );
+        } else {
+            for (fact_index, fact) in detail.facts.iter().enumerate() {
+                let fact_prefix = format!("detail-{}-fact-{fact_index}", detail.id);
+                let card = div()
+                    .rounded_md()
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.accent)
+                                    .font_family(mono.clone())
+                                    .child(SelectableText::new(
+                                        format!("{fact_prefix}-id"),
+                                        clean(&fact.id),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .font_family(mono.clone())
+                                    .child(SelectableText::new(
+                                        format!("{fact_prefix}-kind"),
+                                        clean(&fact.kind),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(format!("{fact_prefix}-summary"))
+                            .test_support()
+                            .child(SelectableText::new(
+                                format!("{fact_prefix}-summary-text"),
+                                clean(&fact.summary),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .font_family(mono.clone())
+                            .child(SelectableText::new(
+                                format!("{fact_prefix}-evidence"),
+                                SharedString::from(format!("依据：{}", fact.evidence)),
+                            )),
+                    );
+                if fact.kind == "pe.imports" {
+                    // Import names are folded into the summary for other rules;
+                    // keep the fact card compact instead of flooding the panel.
+                }
+                body = body.child(card);
             }
-            panel = panel.child(card);
         }
-        panel
+        panel.child(body)
     }
 
     fn render_ai_panel(&self, cx: &mut Context<Self>, p: Palette) -> impl IntoElement {
@@ -2059,7 +2531,46 @@ impl HunterApp {
     }
 }
 
-fn kv(key: &str, value: &str, p: Palette, id_prefix: &str, copyable: bool) -> Div {
+fn kv(
+    key: &str,
+    value: &str,
+    p: Palette,
+    id_prefix: &str,
+    copyable: bool,
+    mono: Option<&SharedString>,
+) -> Div {
+    kv_with_action(
+        key,
+        value,
+        p,
+        id_prefix,
+        copyable.then_some(value),
+        mono,
+        None,
+    )
+}
+
+fn kv_with_action(
+    key: &str,
+    value: &str,
+    p: Palette,
+    id_prefix: &str,
+    copy_value: Option<&str>,
+    mono: Option<&SharedString>,
+    action: Option<AnyElement>,
+) -> Div {
+    let mut value_box = div()
+        .flex_1()
+        .min_w(px(0.))
+        .id(format!("{id_prefix}-value-box"))
+        .test_support()
+        .child(SelectableText::new(
+            format!("{id_prefix}-value"),
+            clean(value),
+        ));
+    if let Some(mono) = mono {
+        value_box = value_box.font_family(mono.clone());
+    }
     let mut row = div()
         .flex()
         .items_start()
@@ -2075,21 +2586,14 @@ fn kv(key: &str, value: &str, p: Palette, id_prefix: &str, copyable: bool) -> Di
                     clean(key),
                 )),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .id(format!("{id_prefix}-value-box"))
-                .test_support()
-                .child(SelectableText::new(
-                    format!("{id_prefix}-value"),
-                    clean(value),
-                )),
-        );
-    if copyable {
+        .child(value_box);
+    if let Some(action) = action {
+        row = row.child(action);
+    }
+    if let Some(copy_value) = copy_value {
         row = row.child(
             Clipboard::new(SharedString::from(id_prefix.to_string()))
-                .value(sanitize_text(value))
+                .value(sanitize_text(copy_value))
                 .tooltip("复制")
                 .accessibility_label(SharedString::from(format!("复制 {key}"))),
         );

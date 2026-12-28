@@ -87,6 +87,23 @@ fn fixture_report() -> ScanReport {
     report
 }
 
+fn fixture_finding(id: &str, entry_id: &str, severity: Severity) -> Finding {
+    Finding {
+        id: id.into(),
+        rule_id: format!("HUNTER-TEST-{id}"),
+        rule_version: 1,
+        title: format!("fixture {id}"),
+        severity,
+        category: "test".into(),
+        entry_ids: vec![entry_id.into()],
+        fact_ids: vec![],
+        summary: "fixture severity".into(),
+        explanation: "fixture explanation".into(),
+        benign_explanations: vec![],
+        next_steps: vec![],
+    }
+}
+
 fn open_root_window(
     cx: &mut TestAppContext,
     report: ScanReport,
@@ -462,6 +479,302 @@ fn ai_preview_text_can_be_selected_and_copied() {
             .expect("selection copied to clipboard");
         assert!(!copied.trim().is_empty());
         assert!(preview.preview.contains(copied.trim()));
+    })
+    .unwrap();
+}
+
+#[test]
+fn severity_stat_cards_filter_rows_and_expose_low_priority() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let mut report = fixture_report();
+    let mut low_entry = report.entries[1].clone();
+    low_entry.id = "E0003".into();
+    low_entry.name = "low.service".into();
+    report.entries.push(low_entry);
+    report
+        .findings
+        .push(fixture_finding("K0002", "E0002", Severity::Medium));
+    report
+        .findings
+        .push(fixture_finding("K0003", "E0003", Severity::Low));
+    report.refresh_summary();
+    let (handle, app) = open_root_window(&mut cx, report);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("stat-high").visible());
+        assert!(window.find("stat-medium").visible());
+        assert!(window.find("stat-low").visible());
+        assert!(window.find("stat-windows_dir").visible());
+
+        window.click("stat-low", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).active_category(), CategoryFilter::Low);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0003"));
+
+        window.click("stat-medium", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).active_category(), CategoryFilter::Medium);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0002"));
+
+        window.click("chip-category-low", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).active_category(), CategoryFilter::Low);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0003"));
+
+        window.click("stat-all", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).active_category(), CategoryFilter::All);
+        assert!(app.read(cx).selected_entry().is_some());
+    })
+    .unwrap();
+}
+
+#[test]
+fn linux_reports_hide_windows_only_statistics() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let mut report = fixture_report();
+    report.platform = "linux".into();
+    report.refresh_summary();
+    let (handle, _) = open_root_window(&mut cx, report);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stat-windows_dir").is_none());
+        assert!(window.find("stat-low").visible());
+    })
+    .unwrap();
+}
+
+#[test]
+fn coverage_gap_details_expand_and_collapse() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let mut report = fixture_report();
+    report.coverage.push(Coverage {
+        source: "long-gap-source".into(),
+        important: true,
+        status: CoverageStatus::Partial,
+        checked: 3,
+        note: "一条需要展开后才能完整阅读的覆盖说明".into(),
+    });
+    report.refresh_summary();
+    let (handle, _) = open_root_window(&mut cx, report);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("coverage-detail-0").is_none());
+        window.click("toggle-coverage", cx);
+        window.render_frame(cx);
+        assert!(window.find("coverage-detail-0").visible());
+        window.click("toggle-coverage", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("coverage-detail-0").is_none());
+    })
+    .unwrap();
+}
+
+#[test]
+fn keyboard_shortcuts_navigate_rows_focus_search_and_close_ai() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window(&mut cx, fixture_report());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("entry-row-0", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0001"));
+
+        window.press("down", cx);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0002"));
+        window.press("up", cx);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0001"));
+
+        window.press("ctrl-f", cx);
+        window.input("systemd", cx);
+        assert_eq!(app.read(cx).selected_entry(), Some("E0002"));
+        window.press("up", cx);
+        assert_eq!(
+            app.read(cx).selected_entry(),
+            Some("E0002"),
+            "arrow keys must stay inside a focused text input"
+        );
+        window.press("escape", cx);
+        window.press("ctrl-f", cx);
+        window.input("temp", cx);
+        assert_eq!(
+            app.read(cx).selected_entry(),
+            Some("E0001"),
+            "Escape must clear the previous search before new text is entered"
+        );
+
+        window.click("toggle-ai", cx);
+        window.render_frame(cx);
+        assert!(app.read(cx).ai_is_open());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!app.read(cx).ai_is_open());
+    })
+    .unwrap();
+}
+
+#[test]
+fn ctrl_o_and_ctrl_e_open_native_pickers() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, _) = open_root_window(&mut cx, fixture_report());
+    let window_handle = gpui_kit::AnyWindowHandle::from(handle);
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("entry-row-0", cx);
+        window.press("ctrl-o", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files);
+        assert!(!options.directories);
+        None
+    });
+    cx.run_until_parked();
+
+    let export_prompted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let prompted_for_export = export_prompted.clone();
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("import-path").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("import-path").is_none());
+        window.press("ctrl-e", cx);
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(!options.files);
+        assert!(options.directories);
+        prompted_for_export.store(true, std::sync::atomic::Ordering::SeqCst);
+        None
+    });
+    cx.run_until_parked();
+    assert!(export_prompted.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn detail_sections_collapse_and_header_stays_fixed_while_scrolling() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let mut report = fixture_report();
+    for index in 0..12 {
+        report.facts.push(Fact {
+            id: format!("F9{index:02}"),
+            entry_id: Some("E0001".into()),
+            kind: "test.extra".into(),
+            summary: format!("extra fact {index}"),
+            evidence: "fixture extra evidence".into(),
+            data: json!({}),
+        });
+    }
+    report.refresh_summary();
+    let (handle, _) = open_root_window(&mut cx, report);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("detail-E0001-finding-0-summary").visible());
+        assert!(window.try_find("facts-collapsed").is_some());
+        assert!(window.try_find("detail-E0001-fact-0-summary").is_none());
+        let header_y = window.find("detail-E0001-name").bounds().origin.y;
+
+        window.click("toggle-findings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("detail-E0001-finding-0-summary").is_none());
+
+        window.click("toggle-facts", cx);
+        window.render_frame(cx);
+        assert!(window.find("detail-E0001-fact-0-summary").visible());
+        let fact_y = window.find("detail-E0001-fact-0-summary").bounds().origin.y;
+        window.scroll(
+            "detail-scroll",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-400.))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window.find("detail-E0001-fact-0-summary").bounds().origin.y < fact_y,
+            "the detail body must scroll independently"
+        );
+        assert_eq!(
+            window.find("detail-E0001-name").bounds().origin.y,
+            header_y,
+            "the detail title and metadata must stay fixed while the body scrolls"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn long_commands_expand_but_copy_remains_complete() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let mut report = fixture_report();
+    let long_command = format!("C:\\Tools\\demo.exe {}", "argument ".repeat(80));
+    report.entries[0].launch.command_line = long_command.clone();
+    report.refresh_summary();
+    let (handle, _) = open_root_window(&mut cx, report);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("toggle-command").visible());
+        let collapsed_height = window
+            .find("copy-detail-E0001-command-value-box")
+            .bounds()
+            .size
+            .height;
+        window.click("toggle-command", cx);
+        window.render_frame(cx);
+        let expanded_height = window
+            .find("copy-detail-E0001-command-value-box")
+            .bounds()
+            .size
+            .height;
+        assert!(
+            expanded_height > collapsed_height,
+            "expanding a long command must reveal the full wrapped command"
+        );
+        window.click("copy-detail-E0001-command", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(long_command.as_str()),
+            "copying must use the full command even when the preview is collapsed"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn ai_panel_overlays_instead_of_resizing_the_detail_pane() {
+    let mut cx = test_context();
+    cx.update(gpui_kit::init);
+    let (handle, app) = open_root_window(&mut cx, fixture_report());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let detail_before = window.find("detail-scroll").bounds();
+        let row_before = window.find("entry-row-0").bounds();
+        window.click("toggle-ai", cx);
+        window.render_frame(cx);
+        assert!(app.read(cx).ai_is_open());
+        assert!(window.find("ai-overlay").visible());
+        assert_eq!(
+            window.find("detail-scroll").bounds().size.width,
+            detail_before.size.width
+        );
+        assert_eq!(
+            window.find("entry-row-0").bounds().size.width,
+            row_before.size.width
+        );
+        window.click("entry-row-0", cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!app.read(cx).ai_is_open());
     })
     .unwrap();
 }
