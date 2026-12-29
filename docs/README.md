@@ -2,6 +2,7 @@
 
 - [桌面端使用](desktop.md)
 - [命令行使用](cli.md)
+- [原始需求](requirements.md)
 - [规则与事实](rules.md)
 - [隐私与 AI](privacy.md)
 - [架构](architecture.md)
